@@ -14,11 +14,11 @@ ARCH     := -march=armv5te -mtune=arm946e-s -mthumb -mthumb-interwork
 EXTRA_INC := -I$(LIBNDS)/include $(if $(wildcard $(CALICO)/include),-I$(CALICO)/include)
 EXTRA_LIB := -L$(LIBNDS)/lib $(if $(wildcard $(CALICO)/lib),-L$(CALICO)/lib)
 
-CFLAGS   := -O2 -Wall $(ARCH) -DARM9 $(EXTRA_INC)
+CFLAGS   := -O2 -Wall $(ARCH) -D__NDS__ -DARM9 $(EXTRA_INC)
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS  := $(ARCH)
 LDFLAGS  := -specs=ds_arm9.specs $(ARCH) -Wl,-Map,$(TOPDIR)/$(TARGET).map
-LIBS     := -lnds9 -lm
+LIBS     := -lnds9 $(if $(wildcard $(CALICO)/lib),-lcalico_ds9) -lm
 
 export OUTPUT   := $(TOPDIR)/$(TARGET)
 export LD       := $(CXX)
