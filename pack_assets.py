@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """
 Automatic Nintendo DS Asset Converter for Naval Battleship HD.
-Finds any .zip (e.g. מודלים ושמע.zip) or naval_hd/ + naval_audio/ folders in repo root,
-converts real HD sprites/seabeds into DS RGB555 C arrays and real WAV/MP3 SFX + radio voices
-into 8-bit signed PCM C arrays -> source/assets_data.h + source/assets_data.c.
+Recursively finds any .zip or extracted naval_hd/ + naval_audio/ folders anywhere in the repo.
 """
-import os, sys, glob, io, wave, struct, math, shutil, subprocess, zipfile
+import os, sys, io, wave, struct, shutil, subprocess, zipfile
 from PIL import Image
 
 OUT_H = os.path.join("source", "assets_data.h")
@@ -15,22 +13,39 @@ class AssetSource:
     def __init__(self):
         self.zf = None
         self.zip_map = {}
-        # Auto-discover any zip containing naval_hd or naval_audio
-        zips = sorted(glob.glob("*.zip"))
-        for zp in zips:
+        self.disk_map = {}
+
+        # 1. Scan all files on disk recursively (handles extracted folders anywhere in repo)
+        zip_candidates = []
+        for root, _, files in os.walk("."):
+            if ".git" in root or "build" in root.split(os.sep):
+                continue
+            for fn in files:
+                full = os.path.join(root, fn)
+                norm = full.replace("\\", "/")
+                if fn.lower().endswith(".zip"):
+                    zip_candidates.append(full)
+                for key in ("naval_hd/", "naval_audio/"):
+                    idx = norm.find(key)
+                    if idx >= 0:
+                        self.disk_map[norm[idx:]] = full
+
+        if self.disk_map:
+            print(f"[pack_assets] Found {len(self.disk_map)} extracted asset files on disk.")
+
+        # 2. Auto-discover any .zip anywhere in repo containing naval_hd or naval_audio
+        for zp in sorted(zip_candidates):
             try:
                 zf = zipfile.ZipFile(zp, "r")
                 names = zf.namelist()
-                if any("naval_hd/" in n or "naval_audio/" in n for n in names):
+                if any("naval_hd/" in n.replace("\\", "/") or "naval_audio/" in n.replace("\\", "/") for n in names):
                     self.zf = zf
                     for n in names:
                         norm = n.replace("\\", "/")
-                        idx_hd = norm.find("naval_hd/")
-                        idx_au = norm.find("naval_audio/")
-                        if idx_hd >= 0:
-                            self.zip_map[norm[idx_hd:]] = n
-                        elif idx_au >= 0:
-                            self.zip_map[norm[idx_au:]] = n
+                        for key in ("naval_hd/", "naval_audio/"):
+                            idx = norm.find(key)
+                            if idx >= 0:
+                                self.zip_map[norm[idx:]] = n
                     print(f"[pack_assets] Using ZIP archive: {zp} ({len(self.zip_map)} entries)")
                     break
                 else:
@@ -38,26 +53,27 @@ class AssetSource:
             except Exception as e:
                 print(f"[pack_assets] Skipping {zp}: {e}")
 
-    def read(self, rel_path):
-        rel = rel_path.replace("\\", "/")
-        if os.path.isfile(rel):
-            with open(rel, "rb") as f:
+        if not self.disk_map and not self.zip_map:
+            print("[pack_assets] ERROR: Could not find naval_hd/ or naval_audio/ or any asset .zip!")
+            print("[pack_assets] Files in repo root:", sorted(os.listdir(".")))
+
+    def _read_exact(self, rel):
+        if rel in self.disk_map:
+            with open(self.disk_map[rel], "rb") as f:
                 return f.read()
         if self.zf and rel in self.zip_map:
             return self.zf.read(self.zip_map[rel])
-        # Try .webp <-> .png fallback automatically
+        return None
+
+    def read(self, rel_path):
+        rel = rel_path.replace("\\", "/")
+        data = self._read_exact(rel)
+        if data is not None:
+            return data
         if rel.endswith(".png"):
-            alt = rel[:-4] + ".webp"
-            if os.path.isfile(alt):
-                with open(alt, "rb") as f: return f.read()
-            if self.zf and alt in self.zip_map:
-                return self.zf.read(self.zip_map[alt])
-        elif rel.endswith(".webp"):
-            alt = rel[:-5] + ".png"
-            if os.path.isfile(alt):
-                with open(alt, "rb") as f: return f.read()
-            if self.zf and alt in self.zip_map:
-                return self.zf.read(self.zip_map[alt])
+            return self._read_exact(rel[:-4] + ".webp")
+        if rel.endswith(".webp"):
+            return self._read_exact(rel[:-5] + ".png")
         return None
 
     def close(self):
@@ -108,7 +124,6 @@ def decode_wav_to_pcm8(raw_bytes, target_hz, max_sec):
     max_in = int(min(len(mono), sr * max_sec))
     mono = mono[:max_in]
     out_len = max(64, int(len(mono) * target_hz / float(sr)))
-    # Resample with linear interpolation + peak normalization for crisp DS playback
     out_f = []
     step = (len(mono) - 1) / float(max(1, out_len - 1))
     peak = 0.001
@@ -145,7 +160,6 @@ def decode_audio_any(src, rel_paths, target_hz, max_sec):
                 data = res.stdout
                 if len(data) >= 64:
                     pcm = [b - 256 if b >= 128 else b for b in data]
-                    # Normalize peak
                     pk = max(1, max(abs(x) for x in pcm))
                     if pk < 105:
                         sc = min(1.8, 118.0 / pk)
@@ -173,9 +187,7 @@ def main():
     os.makedirs("source", exist_ok=True)
     src = AssetSource()
 
-    # 1. Sprite definitions: (C_name, zip_path, width, height, crop_bbox, opaque_tile)
     SPRITES = [
-        # Player Warships (intact + sunk)
         ("spr_p_carrier",       "naval_hd/ship_carrier.png",           96, 22, True, False),
         ("spr_p_carrier_sunk",  "naval_hd/ship_carrier_sunk.png",      96, 22, True, False),
         ("spr_p_battleship",    "naval_hd/ship_battleship.png",        82, 18, True, False),
@@ -188,8 +200,6 @@ def main():
         ("spr_p_corvette_s",    "naval_hd/ship_corvette_sunk.png",     44, 15, True, False),
         ("spr_p_gunboat",       "naval_hd/ship_gunboat.png",           24, 14, True, False),
         ("spr_p_gunboat_s",     "naval_hd/ship_gunboat_sunk.png",      24, 14, True, False),
-
-        # Enemy Warships (intact + sunk)
         ("spr_e_carrier",       "naval_hd/enemy_ship_carrier.png",         96, 22, True, False),
         ("spr_e_carrier_sunk",  "naval_hd/enemy_ship_carrier_sunk.png",    96, 22, True, False),
         ("spr_e_battleship",    "naval_hd/enemy_ship_battleship.png",      82, 18, True, False),
@@ -202,8 +212,6 @@ def main():
         ("spr_e_corvette_s",    "naval_hd/enemy_ship_corvette_sunk.png",   44, 15, True, False),
         ("spr_e_gunboat",       "naval_hd/enemy_ship_gunboat.png",         24, 14, True, False),
         ("spr_e_gunboat_s",     "naval_hd/enemy_ship_gunboat_sunk.png",    24, 14, True, False),
-
-        # Combat objects & projectiles
         ("spr_mine",            "naval_hd/obj_sea_mine.png",           18, 18, True, False),
         ("spr_crate",           "naval_hd/obj_supply_crate.png",       18, 14, True, False),
         ("spr_jet_p",           "naval_hd/vfx_fighter_jet.png",        26, 18, True, False),
@@ -214,31 +222,23 @@ def main():
         ("spr_torp_e",          "naval_hd/enemy_torpedo.png",          16,  6, True, False),
         ("spr_satellite",       "naval_hd/obj_satellite.png",          20, 12, True, False),
         ("spr_miss_ring",       "naval_hd/vfx_miss_ring.png",          18, 18, True, False),
-
-        # 5 Biome Islands
         ("spr_isl_tropical",    "naval_hd/obj_island.png",             32, 32, True, False),
         ("spr_isl_iceberg",     "naval_hd/obj_iceberg.png",            32, 32, True, False),
         ("spr_isl_volcano",     "naval_hd/obj_island_volcano.png",     32, 32, True, False),
         ("spr_isl_cliff",       "naval_hd/obj_island_cliff.png",       32, 32, True, False),
         ("spr_isl_atoll",       "naval_hd/obj_island_atoll.png",       32, 32, True, False),
-
-        # Animated VFX (4 frames each)
         ("spr_exp_0",           "naval_hd/vfx_exp_0.png",              26, 26, True, False),
         ("spr_exp_1",           "naval_hd/vfx_exp_2.png",              26, 26, True, False),
         ("spr_exp_2",           "naval_hd/vfx_exp_4.png",              26, 26, True, False),
         ("spr_exp_3",           "naval_hd/vfx_exp_6.png",              26, 26, True, False),
-
         ("spr_fire_0",          "naval_hd/vfx_fire_0.png",             16, 16, True, False),
         ("spr_fire_1",          "naval_hd/vfx_fire_2.png",             16, 16, True, False),
         ("spr_fire_2",          "naval_hd/vfx_fire_4.png",             16, 16, True, False),
         ("spr_fire_3",          "naval_hd/vfx_fire_6.png",             16, 16, True, False),
-
         ("spr_splash_0",        "naval_hd/vfx_splash_1.png",           22, 22, True, False),
         ("spr_splash_1",        "naval_hd/vfx_splash_3.png",           22, 22, True, False),
         ("spr_splash_2",        "naval_hd/vfx_splash_5.png",           22, 22, True, False),
         ("spr_splash_3",        "naval_hd/vfx_splash_7.png",           22, 22, True, False),
-
-        # Animated Wildlife & Birds (2 frames each)
         ("spr_whale_0",         "naval_hd/wildlife_whale_0.png",       26, 16, True, False),
         ("spr_whale_1",         "naval_hd/wildlife_whale_2.png",       26, 16, True, False),
         ("spr_shark_0",         "naval_hd/wildlife_shark_0.png",       22, 12, True, False),
@@ -250,8 +250,6 @@ def main():
         ("spr_seagull_0",       "naval_hd/anim_seagull_0.png",         14, 12, True, False),
         ("spr_seagull_1",       "naval_hd/anim_seagull_4.png",         14, 12, True, False),
         ("spr_fish",            "naval_hd/fish_tuna_straight.webp",    12,  8, True, False),
-
-        # 64x64 Seamless Ocean, Caustics & 10 Biome Seabeds
         ("tex_ocean_deep",      "naval_hd/tex_ocean_deep.jpg",         64, 64, False, True),
         ("tex_caustics",        "naval_hd/vfx_seabed_caustics.jpg",    64, 64, False, True),
         ("tex_sb_tropical",     "naval_hd/seabed_tropical.jpg",        64, 64, False, True),
@@ -266,7 +264,6 @@ def main():
         ("tex_sb_atlantic",     "naval_hd/seabed_atlantic.jpg",        64, 64, False, True),
     ]
 
-    # 2. Audio definitions: (C_name, candidate_paths_in_priority_order, sample_hz, max_sec)
     AUDIOS = [
         ("sfx_amb_ocean",     ["naval_audio/amb_ocean_calm.wav"],                             6000, 3.5),
         ("sfx_amb_storm",     ["naval_audio/amb_storm_rain.wav"],                             6000, 3.0),
@@ -278,7 +275,6 @@ def main():
         ("sfx_splash",        ["naval_audio/env_predation_splash.wav"],                       8000, 0.85),
         ("sfx_seagull",       ["naval_audio/env_seagull_call.wav"],                           8000, 1.1),
         ("sfx_whale",         ["naval_audio/env_whale_song.wav"],                             7000, 1.6),
-        # Real acted VHF Radio Voices (MP3 decoded via ffmpeg -> fallback to crisp comms_*.wav)
         ("sfx_rad_start",     ["naval_audio/radio_start_01.mp3", "naval_audio/comms_roger_launch.wav"],      7500, 3.0),
         ("sfx_rad_hit1",      ["naval_audio/radio_hit_01.mp3", "naval_audio/comms_hit_target.wav"],          7500, 2.8),
         ("sfx_rad_hit2",      ["naval_audio/radio_hit_03.mp3", "naval_audio/comms_direct_hit.wav"],          7500, 2.5),
@@ -306,7 +302,6 @@ def main():
         fh.write("#pragma once\n#include <stdint.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
         fh.write("typedef struct { const uint16_t* data; uint16_t w; uint16_t h; uint8_t valid; } NdsSprite;\n")
         fh.write("typedef struct { const int8_t* data; uint32_t len; uint16_t rate; uint8_t valid; } NdsSound;\n\n")
-
         fc.write("#include \"assets_data.h\"\n\n")
 
         for (cname, path, w, h, crop, opaque) in SPRITES:
@@ -338,6 +333,8 @@ def main():
     src.close()
     total_kb = (gfx_bytes + sfx_bytes) / 1024.0
     print(f"[pack_assets] Done! GFX: {gfx_loaded}/{len(SPRITES)} ({gfx_bytes/1024:.1f} KB) | Audio: {sfx_loaded}/{len(AUDIOS)} ({sfx_bytes/1024:.1f} KB) | Total: {total_kb:.1f} KB")
+    if gfx_loaded == 0:
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
