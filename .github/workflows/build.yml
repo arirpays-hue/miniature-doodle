@@ -1,4 +1,4 @@
-name: Build Naval Battleship NDS (Full NitroFS HD + Audio)
+name: Build Naval Battleship NDS (BlocksDS + Full NitroFS)
 
 on:
   push:
@@ -9,7 +9,7 @@ jobs:
   build-nds:
     runs-on: ubuntu-latest
     container:
-      image: devkitpro/devkitarm:latest
+      image: skylyrac/blocksds:slim-latest
 
     steps:
       - name: Checkout repository
@@ -18,14 +18,14 @@ jobs:
       - name: Install Python, Pillow & FFmpeg
         run: |
           apt-get update -qq
-          apt-get install -y -qq python3 python3-pil ffmpeg
+          apt-get install -y -qq --no-install-recommends python3 python3-pil ffmpeg
 
       - name: Pack ALL 444 HD Models & ALL 133 Audio Clips into NitroFS
         run: |
           python3 pack_assets.py
           ls -lh nitrofiles/
 
-      - name: Build Nintendo DS ROM with NitroFS
+      - name: Build Nintendo DS ROM (BlocksDS)
         run: |
           make clean
           make
@@ -37,3 +37,4 @@ jobs:
           name: NavalBattleshipDS-ROM
           path: NavalBattleshipDS.nds
           retention-days: 30
+          
