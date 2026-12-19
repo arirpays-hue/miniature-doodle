@@ -101,9 +101,13 @@ def spec_for_3d_tex(stem):
         return 128, 128, 0, False, 1.0
     # Translucent scrolling ocean surface & sunlit seabed caustics
     if stem == "tex_ocean_deep":
-        return 128, 128, 2, False, 0.45
+        return 128, 128, 2, False, 0.44
     if stem == "vfx_seabed_caustics":
-        return 64, 64, 2, False, 0.65
+        return 32, 32, 2, False, 0.65
+
+    # Dedicated True-3D Chase-Cam Missile Sprites (crisp 64x64 A3I5 for close-up!)
+    if stem.startswith("cam_missile_"):
+        return 64, 64, 2, True, 1.0
 
     # HD Warships (intact, sunk, seabed): 255-color crisp detail!
     if "ship_carrier" in stem or "ship_battleship" in stem or "ship_destroyer" in stem or "ship_submarine" in stem:
@@ -113,21 +117,21 @@ def spec_for_3d_tex(stem):
     if "ship_corvette" in stem or "ship_gunboat" in stem:
         return 64, 32, 1, True, 1.0
 
-    # Jumping & Swimming Dolphins (2:1 cropped aspect -> crisp 64x32 A3I5!)
+    # Jumping & Swimming Dolphins
     if stem.startswith("anim_dolphin_") or stem.startswith("wildlife_dolphin_"):
         return 64, 32, 2, True, 1.0
 
-    # HD Explosions, Water Splashes, Shockwave, Sonar Wave (for Bullet-Time Slow-Mo!)
+    # HD Explosions, Water Splashes, Soft Rings & Wakes (tuned for 45KB+ DS VRAM headroom!)
     if stem.startswith("vfx_exp_") or stem == "vfx_explosion":
         return 64, 64, 2, True, 1.0
     if stem.startswith("vfx_splash_") or stem == "vfx_water_splash":
         return 64, 64, 2, True, 1.0
-    if stem in ("vfx_shockwave_ring", "vfx_sinking_foam", "vfx_sonar_wave"):
-        return 64, 64, 2, True, 1.0
-    if stem == "vfx_oil_slick":
-        return 64, 32, 2, True, 1.0
+    if stem in ("vfx_shockwave_ring", "vfx_sonar_wave"):
+        return 32, 32, 2, True, 1.0
+    if stem in ("vfx_oil_slick", "vfx_sinking_foam", "vfx_whitecap_foam", "vfx_searchlight"):
+        return 32, 32, 2, True, 1.0
     if stem in ("vfx_ship_wake", "vfx_torpedo_wake", "vfx_jet_contrail"):
-        return 64, 32, 2, True, 1.0
+        return 32, 16, 2, True, 1.0
 
     # Missile Zoom Situation VFX (VRAM-optimized crisp A3I5!)
     if stem.startswith("vfx_missile_launch_"):
@@ -139,7 +143,7 @@ def spec_for_3d_tex(stem):
     if stem.startswith("vfx_missile_mach_cone_") or stem.startswith("vfx_missile_heat_glow_") or stem.startswith("vfx_missile_water_skim_"):
         return 32, 32, 2, True, 1.0
     if stem.startswith("vfx_missile_flame_") or stem == "vfx_thruster_plume":
-        return 64, 32, 2, True, 1.0
+        return 32, 16, 2, True, 1.0
     if stem.startswith("vfx_fire_") or stem == "vfx_smoke_plume":
         return 32, 32, 2, True, 1.0
     if stem == "vfx_lightning_bolt":
@@ -147,21 +151,23 @@ def spec_for_3d_tex(stem):
     if stem.startswith("vfx_"):
         return 32, 32, 2, True, 1.0
 
-    # HD Missiles, Rockets, Fighter Jets, Torpedoes, Satellites (for Follow-Cam!)
+    # Tactical Missiles, Rockets, Fighter Jets, Torpedoes, Satellites, Aerial Bombs
     if stem in ("vfx_fighter_jet", "enemy_jet"):
-        return 64, 64, 2, True, 1.0
-    if "missile" in stem or "rocket" in stem:
         return 64, 32, 2, True, 1.0
-    if "torpedo" in stem:
+    if "missile" in stem or "rocket" in stem:
+        return 64, 16, 2, True, 1.0
+    if "torpedo" in stem or "aerial_bomb" in stem:
         return 32, 16, 2, True, 1.0
     if "satellite" in stem:
         return 64, 32, 2, True, 1.0
     if stem.startswith("proj_") or stem.startswith("enemy_"):
         return 32, 32, 2, True, 1.0
 
-    # Landmarks, Islands, Clouds, Vessels
+    # Landmarks, Islands, Clouds, Ice Drift, Vessels
     if stem.startswith("env_cloud_"):
-        return 64, 32, 2, True, 0.65
+        return 32, 32, 2, True, 0.65
+    if stem.startswith("env_ice_drift_"):
+        return 64, 32, 2, True, 1.0
     if stem.startswith("env_") or stem in (
         "obj_island", "obj_island_atoll", "obj_iceberg", "obj_island_volcano",
         "obj_island_cliff", "obj_radar_rig", "obj_lighthouse_rock", "obj_reef_shoal",
@@ -174,7 +180,7 @@ def spec_for_3d_tex(stem):
     if stem.startswith("obj_") or stem.startswith("seabed_prop_"):
         return 32, 32, 2, True, 1.0
 
-    # Birds (Seagulls, Parrots, Toucans, Albatross)
+    # Birds (Seagulls, Parrots, Toucans, Albatross + Dive/Catch)
     if stem.startswith("anim_") or stem.startswith("bird_"):
         return 32, 32, 2, True, 1.0
 
