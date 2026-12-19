@@ -648,6 +648,11 @@ static int gSfxNextSlot = 0;
 static int gRadioCh = -1;
 static int gRadioFramesLeft = 0;
 static int gRadioCurPrio = 0;
+static int8_t*  gMenuBgmBuf = nullptr;
+static uint32_t gMenuBgmLen = 0;
+static uint16_t gMenuBgmRate = 10000;
+static int      gMenuBgmCh = -1;
+static int      gMenuBgmFreeDelay = 0;
 static bool gInMenuMode = true;
 static bool gSkirmishRun = false;
 
@@ -790,14 +795,87 @@ static void playRadioCat(RadioCat cat, int prio = 2, u8 vol = 122, SfxId pref = 
     }
 }
 
+static void tickMenuBgmMem() {
+    if (gMenuBgmFreeDelay > 0 && --gMenuBgmFreeDelay == 0) {
+        if (gMenuBgmCh < 0 && gMenuBgmBuf != nullptr) {
+            std::free(gMenuBgmBuf);
+            gMenuBgmBuf = nullptr;
+            gMenuBgmLen = 0;
+        }
+    }
+}
+
+static void stopMenuBgm() {
+    if (gMenuBgmCh >= 0) {
+        soundKill(gMenuBgmCh);
+        gMenuBgmCh = -1;
+        // Wait 3 frames before freeing RAM so ARM7 FIFO finishes stopping DMA cleanly
+        if (gMenuBgmBuf != nullptr) gMenuBgmFreeDelay = 3;
+    } else if (gMenuBgmBuf != nullptr && gMenuBgmFreeDelay == 0) {
+        gMenuBgmFreeDelay = 1;
+    }
+}
+
+static void startMenuBgm() {
+    if (!gAudioOn) return;
+    if (gMenuBgmCh >= 0) return;
+
+    // Reuse already-loaded buffer if still resident in RAM
+    if (gMenuBgmBuf != nullptr && gMenuBgmLen >= 64) {
+        gMenuBgmFreeDelay = 0;
+        gMenuBgmCh = soundPlaySample(gMenuBgmBuf, SoundFormat_8Bit, gMenuBgmLen, gMenuBgmRate, 108, 64, true, 0);
+        return;
+    }
+
+    if (!gSfxFile || (uint32_t)SFX_BGM_MAIN_MENU >= gSfxCount) return;
+    const SfxPakEntry& e = gSfxTable[SFX_BGM_MAIN_MENU];
+    if (e.flags == 0 || e.len < 64) return;
+
+    // Stream full track into Main RAM only while in Main Menu (gracefully steps down if heap tight)
+    uint32_t want = e.len & ~3u;
+    if (want > 2050000u) want = 2050000u;
+    int8_t* buf = nullptr;
+    while (want >= 131072u && !buf) {
+        buf = (int8_t*)std::malloc(want);
+        if (!buf) want = (want * 3u / 4u) & ~3u;
+    }
+    if (!buf) return;
+
+    std::fseek(gSfxFile, (long)e.offset, SEEK_SET);
+    uint32_t got = (uint32_t)std::fread(buf, 1, want, gSfxFile);
+    got &= ~3u;
+    if (got < 64) {
+        std::free(buf);
+        return;
+    }
+    DC_FlushRange(buf, got);
+    gMenuBgmBuf = buf;
+    gMenuBgmLen = got;
+    gMenuBgmRate = (e.rate > 0) ? e.rate : 10000;
+    gMenuBgmFreeDelay = 0;
+    gMenuBgmCh = soundPlaySample(gMenuBgmBuf, SoundFormat_8Bit, gMenuBgmLen, gMenuBgmRate, 108, 64, true, 0);
+}
+
 static void updateAudioAmbience(SfxId desiredWeather) {
+    tickMenuBgmMem();
     if (!gAudioOn) {
         if (gAmbOceanCh >= 0)   { soundKill(gAmbOceanCh); gAmbOceanCh = -1; }
         if (gAmbWeatherCh >= 0) { soundKill(gAmbWeatherCh); gAmbWeatherCh = -1; }
         if (gRadioCh >= 0)      { soundKill(gRadioCh); gRadioCh = -1; gRadioFramesLeft = 0; }
         gActiveWeatherAmb = SFX_NONE;
+        stopMenuBgm();
         return;
     }
+    if (gInMenuMode) {
+        // Silence battle ocean/storm ambience while in Main Menu so the orchestral theme plays cleanly!
+        if (gAmbOceanCh >= 0)   { soundKill(gAmbOceanCh); gAmbOceanCh = -1; }
+        if (gAmbWeatherCh >= 0) { soundKill(gAmbWeatherCh); gAmbWeatherCh = -1; }
+        if (gRadioCh >= 0)      { soundKill(gRadioCh); gRadioCh = -1; gRadioFramesLeft = 0; }
+        gActiveWeatherAmb = SFX_NONE;
+        startMenuBgm();
+        return;
+    }
+    stopMenuBgm();
     if (gAmbOceanCh < 0) {
         uint16_t rate = 11025;
         uint32_t len = loadSfxIntoBuf(SFX_AMB_OCEAN_CALM, gAmbOceanBuf, sizeof(gAmbOceanBuf), rate);
@@ -2959,7 +3037,7 @@ struct NavalGame {
             nextLightning -= realDt;
             if (nextLightning <= 0.0f) {
                 lightningFlash = 1.0f;
-                playSfxId(SFX_ENV_THUNDER_DISTANT_ROLL, 92);
+                if (!gInMenuMode) playSfxId(SFX_ENV_THUNDER_DISTANT_ROLL, 92);
                 nextLightning = 4.5f + rndF() * 6.5f;
             }
         }
@@ -4587,6 +4665,8 @@ static void launchBattleFromMenu(int slotIdx, int stageNum, int forcedTheater, b
     M.state = APP_PLAYING;
     M.fromPause = false;
     M.confirmDelSlot = -1;
+    gInMenuMode = false;
+    stopMenuBgm();
     gSkirmishRun = asSkirmish;
     G.initStage(stageNum, !asSkirmish, forcedTheater);
     if (asSkirmish) {
@@ -4611,6 +4691,7 @@ static void enterMainMenu(bool reloadPreview = false) {
     M.state = APP_MENU;
     M.page = MP_MAIN;
     M.fromPause = false;
+    gInMenuMode = true;
     M.sel = 0;
     M.confirmDelSlot = -1;
     gSkirmishRun = false;
@@ -4627,6 +4708,7 @@ static void enterMainMenu(bool reloadPreview = false) {
     gCam.targetZoom = 1.15f;
     gCam.zoom = 1.15f;
     gCam.mode = CAM_TACTICAL;
+    updateAudioAmbience(SFX_NONE);
 }
 
 static void renderMenuOverlay3D() {
@@ -5652,7 +5734,7 @@ int main() {
     uint32_t frameNum = 0;
 
     while (1) {
-        gInMenuMode = (M.state == APP_MENU);
+        gInMenuMode = (M.state == APP_MENU && !M.fromPause);
         scanKeys();
         u32 kd = keysDown();
         u32 kh = keysHeld();
