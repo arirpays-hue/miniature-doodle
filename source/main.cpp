@@ -170,7 +170,7 @@ static const Glyph FONT_TABLE[] = {
     {'U',0x5B6F},{'V',0x5B6A},{'W',0x5B7D},{'X',0x5AAD},{'Y',0x5AA2},
     {'Z',0x72A7},{'-',0x01C0},{'+',0x05D0},{':',0x0410},{'!',0x2492},
     {'%',0x52A5},{'/',0x12A4},{'.',0x0002},{',',0x0014},{'(',0x2491},
-    {')',0x4492},{'#',0x5F5F},{'?',0x7382},{'*',0x0550},{' ',0x0000}
+    {')',0x4492},{'#',0x5F5F},{'?',0x7382},{'*',0x0550},{'<',0x1511},{'>',0x4454},{' ',0x0000}
 };
 static constexpr int FONT_COUNT = (int)(sizeof(FONT_TABLE) / sizeof(FONT_TABLE[0]));
 static int glyphIndexOf(char c) {
@@ -340,14 +340,30 @@ static int ensureTex3D(GfxId id, bool repeatWrap = false) {
     return tid;
 }
 
-// AUTOMATIC SAVE SYSTEM (FAT / SD CARD VIA BLOCKSDS libnds fat.h)
-// Saves current stage, max stage reached, all-time best score & audio pref.
+// MULTI-SLOT AUTOMATIC SAVE SYSTEM (3 SLOTS + PREFS + V1 MIGRATION)
+// Saves 3 independent campaign slots, career stats & camera/audio prefs.
 // =========================================================================
+static constexpr int SAVE_SLOTS = 3;
+struct SaveSlot {
+    bool used;
+    int  stage;
+    int  maxStage;
+    int  bestScore;
+    int  totalWins;
+    int  totalSunk;
+    int  lastTheater;
+};
+
 static bool gFatOk = false;
 static char gSavePath[256] = "fat:/NavalBattleshipDS.sav";
-static int gSavedStage = 1;
-static int gMaxStage = 1;
-static int gBestScore = 0;
+static SaveSlot gSlots[SAVE_SLOTS];
+static int  gActiveSlot = 0;
+static bool gPref25D = true;
+static bool gPrefFollowCam = true;
+static int  gSavedStage = 1;
+static int  gMaxStage = 1;
+static int  gBestScore = 0;
+static int  gLastSavedTheater = 0;
 
 static inline void putLE32(uint8_t* p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
@@ -358,7 +374,7 @@ static inline void putLE32(uint8_t* p, uint32_t v) {
 static inline uint32_t getLE32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
-static inline uint32_t calcSaveCsum(uint32_t ver, int st, int maxSt, int best, uint32_t aud) {
+static inline uint32_t calcSaveCsumV1(uint32_t ver, int st, int maxSt, int best, uint32_t aud) {
     return (ver * 2654435761u) ^
            ((uint32_t)st * 0x9E3779B1u) ^
            ((uint32_t)maxSt * 0x85EBCA77u) ^
@@ -366,8 +382,41 @@ static inline uint32_t calcSaveCsum(uint32_t ver, int st, int maxSt, int best, u
            (aud * 0x27D4EB2Fu) ^
            0x5A17C3E9u;
 }
+static uint32_t calcSaveCsumV2(const uint8_t* data, size_t len) {
+    uint32_t h = 0x811C9DC5u;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= data[i];
+        h *= 16777619u;
+    }
+    return h ^ 0x5A17C3E9u;
+}
+
+static void clearSlotData(int idx) {
+    if (idx < 0 || idx >= SAVE_SLOTS) return;
+    gSlots[idx] = {false, 1, 1, 0, 0, 0, 0};
+}
+
+static void syncActiveSlotGlobals() {
+    if (gActiveSlot < 0 || gActiveSlot >= SAVE_SLOTS) gActiveSlot = 0;
+    const SaveSlot& s = gSlots[gActiveSlot];
+    gSavedStage = s.used ? s.stage : 1;
+    gMaxStage   = s.used ? s.maxStage : 1;
+    gBestScore  = s.used ? s.bestScore : 0;
+}
+
+static int countUsedSlots() {
+    int c = 0;
+    for (int i = 0; i < SAVE_SLOTS; ++i) if (gSlots[i].used) c++;
+    return c;
+}
 
 static void initSaveStorage() {
+    for (int i = 0; i < SAVE_SLOTS; ++i) clearSlotData(i);
+    gActiveSlot = 0;
+    gPref25D = true;
+    gPrefFollowCam = true;
+    syncActiveSlotGlobals();
+
     gFatOk = fatInitDefault();
     if (!gFatOk) return;
     char* cwd = fatGetDefaultCwd();
@@ -379,57 +428,33 @@ static void initSaveStorage() {
     if (cwd) std::free(cwd);
 }
 
-static bool loadProgress(bool& outAudioOn) {
-    gSavedStage = 1;
-    gMaxStage = 1;
-    gBestScore = 0;
+static bool writeAllSaveSlots(bool audioOn) {
+    syncActiveSlotGlobals();
     if (!gFatOk) return false;
 
-    FILE* f = std::fopen(gSavePath, "rb");
-    if (!f) return false;
-    uint8_t buf[28];
-    size_t got = std::fread(buf, 1, sizeof(buf), f);
-    std::fclose(f);
-    if (got != sizeof(buf)) return false;
-    if (buf[0] != 'N' || buf[1] != 'B' || buf[2] != 'D' || buf[3] != 'S') return false;
-
-    uint32_t ver   = getLE32(buf + 4);
-    int st         = (int)getLE32(buf + 8);
-    int maxSt      = (int)getLE32(buf + 12);
-    int best       = (int)getLE32(buf + 16);
-    uint32_t aud   = getLE32(buf + 20);
-    uint32_t csum  = getLE32(buf + 24);
-    if (ver != 1u || csum != calcSaveCsum(ver, st, maxSt, best, aud)) return false;
-
-    if (st < 1) st = 1; else if (st > 100) st = 100;
-    if (maxSt < st) maxSt = st; else if (maxSt > 100) maxSt = 100;
-    if (best < 0) best = 0;
-
-    gSavedStage = st;
-    gMaxStage = maxSt;
-    gBestScore = best;
-    outAudioOn = (aud != 0u);
-    return true;
-}
-
-static bool saveProgress(int curStage, int bestScore, bool audioOn) {
-    if (curStage < 1) curStage = 1; else if (curStage > 100) curStage = 100;
-    if (bestScore < 0) bestScore = 0;
-    gSavedStage = curStage;
-    if (curStage > gMaxStage) gMaxStage = curStage;
-    if (bestScore > gBestScore) gBestScore = bestScore;
-    if (!gFatOk) return false;
-
-    uint8_t buf[28];
-    uint32_t ver = 1u;
-    uint32_t aud = audioOn ? 1u : 0u;
+    uint8_t buf[112];
+    std::memset(buf, 0, sizeof(buf));
     buf[0] = 'N'; buf[1] = 'B'; buf[2] = 'D'; buf[3] = 'S';
-    putLE32(buf + 4,  ver);
-    putLE32(buf + 8,  (uint32_t)gSavedStage);
-    putLE32(buf + 12, (uint32_t)gMaxStage);
-    putLE32(buf + 16, (uint32_t)gBestScore);
-    putLE32(buf + 20, aud);
-    putLE32(buf + 24, calcSaveCsum(ver, gSavedStage, gMaxStage, gBestScore, aud));
+    putLE32(buf + 4, 2u);
+    putLE32(buf + 8, (uint32_t)gActiveSlot);
+    uint32_t flags = (audioOn ? 1u : 0u) | (gPref25D ? 2u : 0u) | (gPrefFollowCam ? 4u : 0u);
+    putLE32(buf + 12, flags);
+    putLE32(buf + 16, 0u);
+    putLE32(buf + 20, 0u);
+
+    for (int i = 0; i < SAVE_SLOTS; ++i) {
+        uint8_t* p = buf + 28 + i * 28;
+        putLE32(p + 0,  gSlots[i].used ? 1u : 0u);
+        putLE32(p + 4,  (uint32_t)gSlots[i].stage);
+        putLE32(p + 8,  (uint32_t)gSlots[i].maxStage);
+        putLE32(p + 12, (uint32_t)gSlots[i].bestScore);
+        putLE32(p + 16, (uint32_t)gSlots[i].totalWins);
+        putLE32(p + 20, (uint32_t)gSlots[i].totalSunk);
+        putLE32(p + 24, (uint32_t)gSlots[i].lastTheater);
+    }
+    putLE32(buf + 24, 0u);
+    uint32_t csum = calcSaveCsumV2(buf, sizeof(buf));
+    putLE32(buf + 24, csum);
 
     FILE* f = std::fopen(gSavePath, "wb");
     if (!f) return false;
@@ -438,11 +463,113 @@ static bool saveProgress(int curStage, int bestScore, bool audioOn) {
     return wrote == sizeof(buf);
 }
 
+static bool loadProgress(bool& outAudioOn) {
+    for (int i = 0; i < SAVE_SLOTS; ++i) clearSlotData(i);
+    gActiveSlot = 0;
+    gPref25D = true;
+    gPrefFollowCam = true;
+    syncActiveSlotGlobals();
+    if (!gFatOk) return false;
+
+    FILE* f = std::fopen(gSavePath, "rb");
+    if (!f) return false;
+    uint8_t buf[112];
+    size_t got = std::fread(buf, 1, sizeof(buf), f);
+    std::fclose(f);
+    if (got < 28) return false;
+    if (buf[0] != 'N' || buf[1] != 'B' || buf[2] != 'D' || buf[3] != 'S') return false;
+
+    uint32_t ver = getLE32(buf + 4);
+    if (ver == 1u && got == 28) {
+        // Automatic seamless migration from v1 single-slot save into Slot 1!
+        int st        = (int)getLE32(buf + 8);
+        int maxSt     = (int)getLE32(buf + 12);
+        int best      = (int)getLE32(buf + 16);
+        uint32_t aud  = getLE32(buf + 20);
+        uint32_t csum = getLE32(buf + 24);
+        if (csum != calcSaveCsumV1(ver, st, maxSt, best, aud)) return false;
+        if (st < 1) st = 1; else if (st > 100) st = 100;
+        if (maxSt < st) maxSt = st; else if (maxSt > 100) maxSt = 100;
+        if (best < 0) best = 0;
+        gSlots[0] = {true, st, maxSt, best, (st > 1 ? st - 1 : 0), 0, 0};
+        gActiveSlot = 0;
+        outAudioOn = (aud != 0u);
+        syncActiveSlotGlobals();
+        writeAllSaveSlots(outAudioOn);
+        return true;
+    }
+
+    if (ver != 2u || got != sizeof(buf)) return false;
+    uint32_t storedCsum = getLE32(buf + 24);
+    putLE32(buf + 24, 0u);
+    if (storedCsum != calcSaveCsumV2(buf, sizeof(buf))) return false;
+
+    int act = (int)getLE32(buf + 8);
+    if (act < 0 || act >= SAVE_SLOTS) act = 0;
+    gActiveSlot = act;
+    uint32_t flags = getLE32(buf + 12);
+    outAudioOn     = (flags & 1u) != 0u;
+    gPref25D       = (flags & 2u) != 0u;
+    gPrefFollowCam = (flags & 4u) != 0u;
+
+    bool anyUsed = false;
+    for (int i = 0; i < SAVE_SLOTS; ++i) {
+        const uint8_t* p = buf + 28 + i * 28;
+        bool used = (getLE32(p + 0) != 0u);
+        int st    = (int)getLE32(p + 4);
+        int mx    = (int)getLE32(p + 8);
+        int best  = (int)getLE32(p + 12);
+        int wins  = (int)getLE32(p + 16);
+        int sunk  = (int)getLE32(p + 20);
+        int lth   = (int)getLE32(p + 24);
+        if (st < 1) st = 1; else if (st > 100) st = 100;
+        if (mx < st) mx = st; else if (mx > 100) mx = 100;
+        if (best < 0) best = 0;
+        if (wins < 0) wins = 0;
+        if (sunk < 0) sunk = 0;
+        if (lth < 0 || lth >= MAX_THEATERS) lth = 0;
+        gSlots[i] = {used, st, mx, best, wins, sunk, lth};
+        if (used) anyUsed = true;
+    }
+    if (!gSlots[gActiveSlot].used && anyUsed) {
+        for (int i = 0; i < SAVE_SLOTS; ++i) if (gSlots[i].used) { gActiveSlot = i; break; }
+    }
+    syncActiveSlotGlobals();
+    return anyUsed;
+}
+
+static bool saveProgress(int curStage, int bestScore, bool audioOn, int theaterOverride = -1) {
+    if (gActiveSlot < 0 || gActiveSlot >= SAVE_SLOTS) gActiveSlot = 0;
+    if (curStage < 1) curStage = 1; else if (curStage > 100) curStage = 100;
+    if (bestScore < 0) bestScore = 0;
+    SaveSlot& s = gSlots[gActiveSlot];
+    s.used = true;
+    s.stage = curStage;
+    if (curStage > s.maxStage) s.maxStage = curStage;
+    if (bestScore > s.bestScore) s.bestScore = bestScore;
+    if (theaterOverride >= 0 && theaterOverride < MAX_THEATERS) {
+        s.lastTheater = theaterOverride;
+        gLastSavedTheater = theaterOverride;
+    } else if (gLastSavedTheater >= 0 && gLastSavedTheater < MAX_THEATERS) {
+        s.lastTheater = gLastSavedTheater;
+    }
+    return writeAllSaveSlots(audioOn);
+}
+
+static void deleteSaveSlot(int idx, bool audioOn) {
+    if (idx < 0 || idx >= SAVE_SLOTS) return;
+    clearSlotData(idx);
+    if (gActiveSlot == idx) {
+        for (int i = 0; i < SAVE_SLOTS; ++i) {
+            if (gSlots[i].used) { gActiveSlot = i; break; }
+        }
+    }
+    writeAllSaveSlots(audioOn);
+}
+
 static void resetProgress(bool audioOn) {
-    gSavedStage = 1;
-    gMaxStage = 1;
-    gBestScore = 0;
-    saveProgress(1, 0, audioOn);
+    clearSlotData(gActiveSlot);
+    saveProgress(1, 0, audioOn, 0);
 }
 
 
@@ -468,6 +595,8 @@ static int gSfxNextSlot = 0;
 static int gRadioCh = -1;
 static int gRadioFramesLeft = 0;
 static int gRadioCurPrio = 0;
+static bool gInMenuMode = true;
+static bool gSkirmishRun = false;
 
 static void buildFallbackSfx() {
     uint32_t nr = 0xA51F3391u;
@@ -726,6 +855,13 @@ static const TheaterDef THEATERS[MAX_THEATERS] = {
 };
 
 static const char* WX_NAME[7] = {"CLEAR","SUNSET","MIST","STORM","NIGHT","SNOW","AURORA"};
+static const char* REGION_NAME[22] = {
+    "ARCTIC", "ANTARCTIC", "TROPICAL", "MEDITERRANEAN", "FJORD",
+    "DESERT", "VOLCANIC", "BIOLUM ABYSS", "ATLANTIC", "KELP FOREST",
+    "MANGROVE", "JAPAN SEA", "CARIBBEAN", "BARRIER REEF", "ATLANTIS",
+    "NORTH SEA", "MARIANA", "BERMUDA WRECK", "CYBER HARBOR",
+    "CRYSTAL SEA", "VENICE LAGOON", "PINK SALT FLATS"
+};
 
 static bool regionSupportsDolphins(BiomeRegion r) {
     return r == REG_TROPICAL || r == REG_MEDITERRANEAN || r == REG_DESERT || r == REG_ATLANTIC ||
@@ -1584,9 +1720,11 @@ struct NavalGame {
         }
     }
 
-    void initStage(int newStage, bool persistSave = true) {
+    void initStage(int newStage, bool persistSave = true, int forcedTheater = -1) {
         stage = (newStage < 1) ? 1 : (newStage > 100 ? 100 : newStage);
-        theaterIdx = theaterOrder[(stage - 1) % MAX_THEATERS];
+        if (forcedTheater >= 0 && forcedTheater < MAX_THEATERS) theaterIdx = forcedTheater;
+        else theaterIdx = theaterOrder[(stage - 1) % MAX_THEATERS];
+        gLastSavedTheater = theaterIdx;
         gridN = gridForStage(stage);
         std::memset(enemyFog, 0, sizeof(enemyFog));
         std::memset(playerHits, 0, sizeof(playerHits));
@@ -1656,11 +1794,14 @@ struct NavalGame {
                 case 60: setTicker("WARNING: ENEMY ARMADA UNLOCKED SMART WEAPONS!"); break;
                 case 62: setTicker("UNLOCKED: TWIN FIGHTER JETS ONLINE!"); break;
                 case 66: setTicker("UNLOCKED: ORBITAL SPY SATELLITE ONLINE!"); break;
+                case 70: setTicker("UNLOCKED: STAGE + BIOME SELECT & FREE SKIRMISH!"); break;
                 default: setTicker("3D HD ENGINE READY - TAP TO FIRE | L/R ZOOM!"); break;
             }
         }
-        if (persistSave) saveProgress(stage, gBestScore, gAudioOn);
-        playRadioCat(RC_START, 2, 118);
+        if (persistSave) {
+            saveProgress(stage, gBestScore, gAudioOn, theaterIdx);
+            playRadioCat(RC_START, 2, 118);
+        }
     }
 
     bool hasActiveProjectiles() const {
@@ -1864,7 +2005,10 @@ struct NavalGame {
                 bool sunk = isShipSunk(enemyShips[hitIdx], enemyFog);
                 if (sunk) {
                     sunkShip = &enemyShips[hitIdx];
-                    if (enemyShips[hitIdx].sinkAnim == 0.0f) enemyShips[hitIdx].sinkAnim = 0.01f;
+                    if (enemyShips[hitIdx].sinkAnim == 0.0f) {
+                        enemyShips[hitIdx].sinkAnim = 0.01f;
+                        gSlots[gActiveSlot].totalSunk++;
+                    }
                 }
                 score += (sunk ? 250 : 100) * (1 + (hitStreak < 3 ? hitStreak : 3));
                 if (score > gBestScore) gBestScore = score;
@@ -1919,7 +2063,13 @@ struct NavalGame {
             score = ((score > 300) ? score : 300) + stage * 30;
             if (score > gBestScore) gBestScore = score;
             int nextSt = (stage < 100) ? (stage + 1) : 100;
-            saveProgress(nextSt, gBestScore, gAudioOn);
+            gSlots[gActiveSlot].totalWins++;
+            if (gSkirmishRun) {
+                if (gBestScore > gSlots[gActiveSlot].bestScore) gSlots[gActiveSlot].bestScore = gBestScore;
+                writeAllSaveSlots(gAudioOn);
+            } else {
+                saveProgress(nextSt, gBestScore, gAudioOn, theaterIdx);
+            }
             playSfxId(SFX_ENV_VICTORY_FANFARE, 118);
             playRadioCat(RC_SUNK, 4, 124);
             setTicker(gFatOk ? "VICTORY! PROGRESS AUTO-SAVED!" : "VICTORY! SECTOR CLEARED!");
@@ -2042,7 +2192,12 @@ struct NavalGame {
                 enemyDelayFrames = 0;
                 returnDelayFrames = 0;
                 if (score > gBestScore) gBestScore = score;
-                saveProgress(stage, gBestScore, gAudioOn);
+                if (gSkirmishRun) {
+                    if (gBestScore > gSlots[gActiveSlot].bestScore) gSlots[gActiveSlot].bestScore = gBestScore;
+                    writeAllSaveSlots(gAudioOn);
+                } else {
+                    saveProgress(stage, gBestScore, gAudioOn);
+                }
                 playSfxId(SFX_ENV_DEFEAT_HORN, 118);
                 setTicker("DEFEAT! FLEET DESTROYED!");
                 return;
@@ -2601,7 +2756,7 @@ struct NavalGame {
             }
         }
 
-        if (status == 0) {
+        if (status == 0 && !gInMenuMode) {
             nextChatter -= realDt;
             if (nextChatter <= 0.0f) {
                 nextChatter = 18.0f + rndF() * 14.0f;
@@ -3155,6 +3310,44 @@ static void hudText(float px, float py, const char* s, u8 r, u8 g, u8 b, float s
 // =========================================================================
 // MAIN HARDWARE 3D SCENE RENDERER (BOTTOM TOUCH SCREEN @ 60 FPS!)
 // =========================================================================
+enum AppState { APP_MENU = 0, APP_PLAYING, APP_PAUSE };
+enum MenuPage { MP_MAIN = 0, MP_SLOTS, MP_STAGE_SELECT, MP_OPTIONS, MP_GUIDE };
+enum MainMenuAction { MMA_PLAY = 0, MMA_SLOTS, MMA_STAGE_BIOME, MMA_OPTIONS, MMA_GUIDE };
+
+static constexpr int STAGE_SELECT_UNLOCK_STAGE = 70;
+static inline bool isStageBiomeSelectUnlocked() {
+    return gMaxStage >= STAGE_SELECT_UNLOCK_STAGE;
+}
+static int buildVisibleMainMenu(MainMenuAction outActs[5]) {
+    int n = 0;
+    outActs[n++] = MMA_PLAY;
+    outActs[n++] = MMA_SLOTS;
+    if (isStageBiomeSelectUnlocked()) {
+        outActs[n++] = MMA_STAGE_BIOME;
+    }
+    outActs[n++] = MMA_OPTIONS;
+    outActs[n++] = MMA_GUIDE;
+    return n;
+}
+
+struct MenuCtrl {
+    AppState state = APP_MENU;
+    MenuPage page = MP_MAIN;
+    bool fromPause = false;
+    int  sel = 0;
+    int  confirmDelSlot = -1;
+    int  pickStage = 1;
+    int  pickTheater = -1;
+    bool freeSkirmish = false;
+    int  saveFlashFrames = 0;
+    int  pauseSel = 0;
+    float menuTime = 0.0f;
+};
+static MenuCtrl M;
+
+static void renderMenuOverlay3D();
+static void renderPauseOverlay3D();
+
 static void render3DBottomScreen() {
     const TheaterDef& th = G.curTheater();
     WeatherType wx = th.wx[((int)G.wxPhase) & 3];
@@ -3687,7 +3880,7 @@ static void render3DBottomScreen() {
         drawBillboard3D(GFX_VFX_LIGHTNING_BOLT, 0.0f, 1.55f, -1.2f, 1.2f, 2.6f, 0.0f, (int)(G.lightningFlash * 30.0f), 54, 235, 248, 255);
     }
 
-    if (G.status == 0 && gCam.mode == CAM_TACTICAL) {
+    if (M.state == APP_PLAYING && G.status == 0 && gCam.mode == CAM_TACTICAL) {
         float rx0 = G.gridToWorldX((float)G.cursorC), rz0 = G.gridToWorldZ((float)G.cursorR);
         float rx1 = rx0 + cs, rz1 = rz0 + cs;
         u8 rr = 255, rg = 230, rb = 75;
@@ -3714,6 +3907,11 @@ static void render3DBottomScreen() {
     glOrtho(0.0f, 4.0f, 3.0f, 0.0f, -4.0f, 4.0f);
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
+
+    if (M.state == APP_MENU) {
+        renderMenuOverlay3D();
+        return;
+    }
 
     if (gCam.letterbox > 0.02f) {
         // Cloud Occlusion atmospheric wash across camera lens
@@ -3776,6 +3974,11 @@ static void render3DBottomScreen() {
         if (G.showPlayerOnBot) hudText(7.0f, 7.0f, "MY FLEET", 80, 245, 180, 1.0f, 2.55f);
         else if (!G.playerTurn || G.hasActiveProjectiles()) hudText(7.0f, 7.0f, "WAIT...", 255, 95, 110, 1.0f, 2.55f);
         else hudText(7.0f, 7.0f, "ATTACK!", 255, 220, 85, 1.0f, 2.55f);
+
+        // Compact tappable [MENU] button so touch-only players can pause/load saves anytime
+        hudRect(60.0f, 3.0f, 34.0f, 13.0f, 12, 30, 50, 25, 20, 2.40f);
+        hudBorder(60.0f, 3.0f, 34.0f, 13.0f, 80, 175, 225, 2.45f);
+        hudText(65.0f, 7.0f, "MENU", 195, 235, 255, 1.0f, 2.55f);
 
         if (G.showPlayerOnBot && G.shotsFired == 0) {
             hudRect(3.0f, 18.0f, 54.0f, 11.0f, 12, 32, 48, 22, 20, 2.40f);
@@ -3847,8 +4050,12 @@ static void render3DBottomScreen() {
         hudBorder(24.0f, 56.0f, 208.0f, 52.0f, 255, G.status == 1 ? 220 : 80, G.status == 1 ? 80 : 95, 3.40f);
         hudText(48.0f, 68.0f, G.status == 1 ? "SECTOR CLEARED!" : "FLEET DESTROYED!",
                 255, G.status == 1 ? 230 : 100, G.status == 1 ? 90 : 110, 1.8f, 3.48f);
-        const char* hint = (G.statusLockFrames > 0) ? "STAND BY..." : (G.status == 1 ? "TAP OR PRESS A: NEXT STAGE" : "TAP OR PRESS A: RETRY");
-        hudText((G.statusLockFrames > 0) ? 102.0f : 44.0f, 92.0f, hint, 225, 245, 255, 1.0f, 3.48f);
+        const char* hint = (G.statusLockFrames > 0) ? "STAND BY..." : (G.status == 1 ? "A/TAP: NEXT  B: MENU" : "A/TAP: RETRY  B: MENU");
+        hudText((G.statusLockFrames > 0) ? 102.0f : 52.0f, 92.0f, hint, 225, 245, 255, 1.0f, 3.48f);
+    }
+
+    if (M.state == APP_PAUSE) {
+        renderPauseOverlay3D();
     }
 }
 
@@ -3956,7 +4163,7 @@ static void renderTopScreen() {
     drawText(fbTop, 178, 129, "L/R:ZOOM +/-", rgb8(120, 235, 255));
     drawText(fbTop, 178, 138, "X:BOARD B:CAM", rgb8(150, 180, 205));
     drawText(fbTop, 178, 147, gAudioOn ? "Y:SFX ON" : "Y:SFX OFF", gAudioOn ? rgb8(90, 235, 170) : rgb8(220, 90, 90));
-    drawText(fbTop, 178, 156, "START:RETRY", rgb8(150, 180, 205));
+    drawText(fbTop, 178, 156, "START:PAUSE", rgb8(150, 180, 205));
     drawText(fbTop, 178, 165, gFatOk ? "AUTO-SAVE ON" : "SAVE:NO SD", gFatOk ? rgb8(80, 235, 175) : rgb8(190, 160, 95));
 
     fillRect(fbTop, 0, 181, SCR_W, 11, G.alertFlash > 0.1f ? rgb8(120, 24, 34) : rgb8(12, 30, 50));
@@ -4057,7 +4264,770 @@ static bool handleHudTouch(int tx, int ty) {
             return true;
         }
     }
+    if (tx >= 58 && tx <= 96 && ty >= 1 && ty <= 18 && gCam.mode == CAM_TACTICAL && G.status == 0) {
+        M.state = APP_PAUSE;
+        M.pauseSel = 0;
+        playSynth(fbCrate, sizeof(fbCrate), 13200, 62);
+        return true;
+    }
     return false;
+}
+
+// =========================================================================
+// DUAL-SCREEN MAIN MENU, 3-SLOT SAVE MANAGER, BIOME SELECT & PAUSE MENU
+// =========================================================================
+static void applyUserPrefsToCam() {
+    gCam.mode25D = gPref25D;
+    gCam.followEnabled = gPrefFollowCam;
+}
+
+static void launchBattleFromMenu(int slotIdx, int stageNum, int forcedTheater, bool isNewSlot, bool asSkirmish = false) {
+    if (slotIdx >= 0 && slotIdx < SAVE_SLOTS) gActiveSlot = slotIdx;
+    if (!isStageBiomeSelectUnlocked()) {
+        asSkirmish = false;
+        forcedTheater = -1;
+    }
+    if (isNewSlot) {
+        clearSlotData(gActiveSlot);
+        gSlots[gActiveSlot].used = true;
+        gSlots[gActiveSlot].stage = stageNum;
+        gSlots[gActiveSlot].maxStage = stageNum;
+        gSlots[gActiveSlot].bestScore = 0;
+        gSlots[gActiveSlot].totalWins = 0;
+        gSlots[gActiveSlot].totalSunk = 0;
+    } else if (!gSlots[gActiveSlot].used) {
+        gSlots[gActiveSlot].used = true;
+        gSlots[gActiveSlot].stage = stageNum;
+        gSlots[gActiveSlot].maxStage = stageNum;
+    }
+    syncActiveSlotGlobals();
+    applyUserPrefsToCam();
+    M.state = APP_PLAYING;
+    M.fromPause = false;
+    M.confirmDelSlot = -1;
+    gSkirmishRun = asSkirmish;
+    G.initStage(stageNum, !asSkirmish, forcedTheater);
+    if (asSkirmish) {
+        playRadioCat(RC_START, 2, 118);
+    }
+    if (forcedTheater >= 0 && forcedTheater < MAX_THEATERS) {
+        char buf[56];
+        std::snprintf(buf, sizeof(buf), "%s: %s (S%d)!", asSkirmish ? "SKIRMISH" : "DEPLOYED", THEATERS[forcedTheater].name, stageNum);
+        G.setTicker(buf);
+    } else if (asSkirmish) {
+        char buf[56];
+        std::snprintf(buf, sizeof(buf), "FREE SKIRMISH: STAGE %d DEPLOYED!", stageNum);
+        G.setTicker(buf);
+    } else if (!isNewSlot && stageNum > 1) {
+        char buf[56];
+        std::snprintf(buf, sizeof(buf), "SLOT %d LOADED: STAGE %d | BEST %d", gActiveSlot + 1, stageNum, gBestScore);
+        G.setTicker(buf);
+    }
+}
+
+static void enterMainMenu(bool reloadPreview = false) {
+    M.state = APP_MENU;
+    M.page = MP_MAIN;
+    M.fromPause = false;
+    M.sel = 0;
+    M.confirmDelSlot = -1;
+    gSkirmishRun = false;
+    M.pickStage = gSavedStage;
+    M.pickTheater = -1;
+    if (!isStageBiomeSelectUnlocked()) {
+        M.freeSkirmish = false;
+    }
+    applyUserPrefsToCam();
+    if (reloadPreview) {
+        int pvTh = gSlots[gActiveSlot].used ? gSlots[gActiveSlot].lastTheater : -1;
+        G.initStage(gSavedStage, false, pvTh);
+    }
+    gCam.targetZoom = 1.15f;
+    gCam.zoom = 1.15f;
+    gCam.mode = CAM_TACTICAL;
+}
+
+static void renderMenuOverlay3D() {
+    hudRect(0.0f, 0.0f, 256.0f, 18.0f, 6, 16, 28, 29, 20, 2.60f);
+    hudRect(0.0f, 18.0f, 256.0f, 1.0f, 52, 138, 192, 31, 21, 2.62f);
+    hudRect(0.0f, 174.0f, 256.0f, 18.0f, 6, 16, 28, 29, 20, 2.60f);
+    hudRect(0.0f, 173.0f, 256.0f, 1.0f, 44, 108, 152, 31, 21, 2.62f);
+
+    if (M.page == MP_MAIN) {
+        hudText(6.0f, 6.0f, "NAVAL COMMAND MENU", 125, 232, 255, 1.0f, 2.95f);
+        char sTag[24];
+        std::snprintf(sTag, sizeof(sTag), "SLOT %d  %s", gActiveSlot + 1, gFatOk ? "SD" : "RAM");
+        hudText(192.0f, 6.0f, sTag, gFatOk ? 85 : 240, gFatOk ? 242 : 205, gFatOk ? 180 : 100, 1.0f, 2.95f);
+
+        bool hasSave = (countUsedSlots() > 0);
+        char b0Right[24], b1Right[16], b3Right[20];
+        if (hasSave) {
+            std::snprintf(b0Right, sizeof(b0Right), "S%d SL%d", gSlots[gActiveSlot].stage, gActiveSlot + 1);
+        } else {
+            std::snprintf(b0Right, sizeof(b0Right), "STAGE 1");
+        }
+        std::snprintf(b1Right, sizeof(b1Right), "%d/3 USED", countUsedSlots());
+        std::snprintf(b3Right, sizeof(b3Right), "%s %s", gPref25D ? "2.5D" : "TOP", gAudioOn ? "SFX" : "MUTE");
+
+        const char* titles[5] = {
+            hasSave ? "CONTINUE CAMPAIGN" : "START NEW CAMPAIGN",
+            "LOAD / SAVE SLOTS",
+            "STAGE + BIOME SELECT",
+            "OPTIONS + CAMERA",
+            "CONTROLS + ARSENAL"
+        };
+        const char* badges[5] = { b0Right, b1Right, "65 MAPS", b3Right, "GUIDE" };
+        const u8 ar[5] = {  72,  90, 255, 195, 140 };
+        const u8 ag[5] = { 242, 212, 206, 155, 220 };
+        const u8 ab[5] = { 175, 255,  88, 255, 255 };
+
+        MainMenuAction acts[5];
+        int visCnt = buildVisibleMainMenu(acts);
+        if (M.sel >= visCnt) M.sel = visCnt - 1;
+        float startY = (visCnt == 4) ? 33.0f : 25.0f;
+        float stepY  = (visCnt == 4) ? 34.0f : 29.0f;
+
+        for (int i = 0; i < visCnt; ++i) {
+            int a = (int)acts[i];
+            float by = startY + i * stepY;
+            bool sel = (M.sel == i);
+            hudRect(18.0f, by, 220.0f, 24.0f,
+                    sel ? 18 : 8, sel ? 56 : 22, sel ? 86 : 38,
+                    sel ? 29 : 24, 21 + (i & 1), 2.70f);
+            hudBorder(18.0f, by, 220.0f, 24.0f,
+                      sel ? ar[a] : 44, sel ? ag[a] : 98, sel ? ab[a] : 138, 2.75f);
+            hudRect(19.0f, by + 2.0f, 3.0f, 20.0f, ar[a], ag[a], ab[a], 31, 22, 2.78f);
+            if (sel) hudText(26.0f, by + 9.0f, ">", ar[a], ag[a], ab[a], 1.0f, 2.95f);
+            hudText(34.0f, by + 9.0f, titles[a], sel ? 255 : 218, sel ? 255 : 235, sel ? 255 : 248, 1.0f, 2.95f);
+
+            int bLen = (int)std::strlen(badges[a]);
+            hudText(232.0f - (float)(bLen * 4), by + 9.0f, badges[a], ar[a], ag[a], ab[a], 1.0f, 2.95f);
+        }
+        hudText(18.0f, 180.0f, "TAP OPTION OR D-PAD + A TO SELECT", 175, 220, 245, 1.0f, 2.95f);
+        return;
+    }
+
+    hudRect(206.0f, 2.0f, 46.0f, 14.0f, 18, 42, 64, 31, 21, 2.72f);
+    hudBorder(206.0f, 2.0f, 46.0f, 14.0f, 110, 210, 255, 2.76f);
+    hudText(212.0f, 6.0f, "< BACK", 230, 248, 255, 1.0f, 2.95f);
+
+    if (M.page == MP_SLOTS) {
+        hudText(6.0f, 6.0f, "LOAD / SAVE SLOTS", 125, 232, 255, 1.0f, 2.95f);
+        for (int i = 0; i < SAVE_SLOTS; ++i) {
+            float cy = 24.0f + i * 48.0f;
+            bool sel = (M.sel == i);
+            const SaveSlot& s = gSlots[i];
+            hudRect(8.0f, cy, 192.0f, 42.0f,
+                    sel ? 16 : 8, sel ? 48 : 22, sel ? 74 : 38,
+                    sel ? 29 : 25, 21 + (i & 1), 2.70f);
+            hudBorder(8.0f, cy, 192.0f, 42.0f,
+                      sel ? 90 : 44, sel ? 235 : 96, sel ? 255 : 138, 2.75f);
+            hudRect(9.0f, cy + 2.0f, 3.0f, 38.0f,
+                    s.used ? (i == gActiveSlot ? 75 : 80) : 95,
+                    s.used ? (i == gActiveSlot ? 245 : 190) : 120,
+                    s.used ? (i == gActiveSlot ? 175 : 255) : 145, 31, 22, 2.78f);
+
+            char hdr[36], sub[40], thLine[36];
+            if (s.used) {
+                std::snprintf(hdr, sizeof(hdr), "SLOT %d%s  STG %d", i + 1, (i == gActiveSlot ? " *" : ""), s.stage);
+                std::snprintf(sub, sizeof(sub), "MAX:%d  BEST:%d  W:%d", s.maxStage, s.bestScore, s.totalWins);
+                std::snprintf(thLine, sizeof(thLine), "%s", THEATERS[s.lastTheater % MAX_THEATERS].name);
+                hudText(17.0f, cy + 5.0f,  hdr, 255, 232, 110, 1.0f, 2.95f);
+                hudText(17.0f, cy + 16.0f, sub, 210, 238, 255, 1.0f, 2.95f);
+                hudText(17.0f, cy + 27.0f, thLine, 120, 225, 245, 1.0f, 2.95f);
+                hudRect(17.0f, cy + 36.0f, 174.0f, 3.0f, 16, 34, 52, 31, 22, 2.80f);
+                float fillW = clampf((float)s.maxStage / 100.0f, 0.04f, 1.0f) * 174.0f;
+                hudRect(17.0f, cy + 36.0f, fillW, 3.0f, 65, 235, 175, 31, 23, 2.84f);
+            } else {
+                std::snprintf(hdr, sizeof(hdr), "SLOT %d - EMPTY", i + 1);
+                hudText(17.0f, cy + 8.0f,  hdr, 165, 195, 220, 1.0f, 2.95f);
+                hudText(17.0f, cy + 23.0f, "TAP TO START NEW CAMPAIGN", 105, 210, 240, 1.0f, 2.95f);
+            }
+
+            bool confirming = (M.confirmDelSlot == i);
+            hudRect(204.0f, cy, 44.0f, 42.0f,
+                    s.used ? (confirming ? 120 : 48) : 14,
+                    s.used ? (confirming ? 24 : 18)  : 54,
+                    s.used ? (confirming ? 34 : 26)  : 44, 28, 22, 2.70f);
+            hudBorder(204.0f, cy, 44.0f, 42.0f,
+                      s.used ? (confirming ? 255 : 210) : 70,
+                      s.used ? (confirming ? 90 : 85)   : 235,
+                      s.used ? (confirming ? 100 : 95)  : 170, 2.75f);
+            if (s.used) {
+                hudText(confirming ? 210.0f : 218.0f, cy + 14.0f, confirming ? "SURE?" : "DEL", 255, confirming ? 230 : 120, confirming ? 95 : 130, 1.0f, 2.95f);
+                if (confirming) hudText(214.0f, cy + 24.0f, "TAP!", 255, 150, 150, 1.0f, 2.95f);
+            } else {
+                hudText(218.0f, cy + 18.0f, "NEW", 95, 245, 185, 1.0f, 2.95f);
+            }
+        }
+        hudText(10.0f, 180.0f,
+                M.confirmDelSlot >= 0 ? "TAP SURE? AGAIN TO ERASE SLOT!" : "TAP SLOT TO LOAD/START - X:DEL - B:BACK",
+                M.confirmDelSlot >= 0 ? 255 : 175, M.confirmDelSlot >= 0 ? 185 : 220, M.confirmDelSlot >= 0 ? 95 : 245, 1.0f, 2.95f);
+        return;
+    }
+
+    if (M.page == MP_STAGE_SELECT) {
+        hudText(6.0f, 6.0f, "STAGE + BIOME SELECT", 255, 218, 96, 1.0f, 2.95f);
+
+        bool s0 = (M.sel == 0);
+        hudRect(10.0f, 24.0f, 236.0f, 44.0f, s0 ? 16 : 8, s0 ? 44 : 22, s0 ? 68 : 38, 28, 21, 2.70f);
+        hudBorder(10.0f, 24.0f, 236.0f, 44.0f, s0 ? 90 : 44, s0 ? 225 : 96, s0 ? 255 : 138, 2.75f);
+
+        hudRect(15.0f, 29.0f, 28.0f, 17.0f, 16, 42, 66, 31, 22, 2.78f);
+        hudBorder(15.0f, 29.0f, 28.0f, 17.0f, 80, 185, 240, 2.82f);
+        hudText(20.0f, 35.0f, "-10", 220, 245, 255, 1.0f, 2.95f);
+
+        hudRect(47.0f, 29.0f, 24.0f, 17.0f, 16, 42, 66, 31, 22, 2.78f);
+        hudBorder(47.0f, 29.0f, 24.0f, 17.0f, 80, 185, 240, 2.82f);
+        hudText(53.0f, 35.0f, "-1", 220, 245, 255, 1.0f, 2.95f);
+
+        char stLbl[32];
+        int maxLim = M.freeSkirmish ? 100 : gMaxStage;
+        std::snprintf(stLbl, sizeof(stLbl), "STAGE %d / %d", M.pickStage, maxLim);
+        hudText(86.0f, 35.0f, stLbl, 255, 232, 110, 1.0f, 2.95f);
+
+        hudRect(185.0f, 29.0f, 24.0f, 17.0f, 16, 42, 66, 31, 22, 2.78f);
+        hudBorder(185.0f, 29.0f, 24.0f, 17.0f, 80, 185, 240, 2.82f);
+        hudText(191.0f, 35.0f, "+1", 220, 245, 255, 1.0f, 2.95f);
+
+        hudRect(213.0f, 29.0f, 28.0f, 17.0f, 16, 42, 66, 31, 22, 2.78f);
+        hudBorder(213.0f, 29.0f, 28.0f, 17.0f, 80, 185, 240, 2.82f);
+        hudText(218.0f, 35.0f, "+10", 220, 245, 255, 1.0f, 2.95f);
+
+        hudRect(15.0f, 50.0f, 226.0f, 14.0f, M.freeSkirmish ? 40 : 12, M.freeSkirmish ? 30 : 34, M.freeSkirmish ? 72 : 52, 31, 22, 2.78f);
+        hudBorder(15.0f, 50.0f, 226.0f, 14.0f, M.freeSkirmish ? 195 : 70, M.freeSkirmish ? 140 : 210, M.freeSkirmish ? 255 : 185, 2.82f);
+        hudText(26.0f, 54.0f,
+                M.freeSkirmish ? "MODE: FREE SKIRMISH (ALL 100 STAGES!)" : "MODE: CAMPAIGN (UNLOCKED STAGES)",
+                M.freeSkirmish ? 225 : 115, M.freeSkirmish ? 185 : 245, 255, 1.0f, 2.95f);
+
+        bool s1 = (M.sel == 1);
+        hudRect(10.0f, 74.0f, 236.0f, 52.0f, s1 ? 16 : 8, s1 ? 44 : 22, s1 ? 68 : 38, 28, 21, 2.70f);
+        hudBorder(10.0f, 74.0f, 236.0f, 52.0f, s1 ? 90 : 44, s1 ? 225 : 96, s1 ? 255 : 138, 2.75f);
+
+        hudRect(15.0f, 79.0f, 26.0f, 20.0f, 16, 42, 66, 31, 22, 2.78f);
+        hudBorder(15.0f, 79.0f, 26.0f, 20.0f, 80, 185, 240, 2.82f);
+        hudText(25.0f, 86.0f, "<", 230, 248, 255, 1.0f, 2.95f);
+
+        hudRect(215.0f, 79.0f, 26.0f, 20.0f, 16, 42, 66, 31, 22, 2.78f);
+        hudBorder(215.0f, 79.0f, 26.0f, 20.0f, 80, 185, 240, 2.82f);
+        hudText(226.0f, 86.0f, ">", 230, 248, 255, 1.0f, 2.95f);
+
+        if (M.pickTheater < 0) {
+            hudText(60.0f, 82.0f, "THEATER: AUTO (STAGE)", 140, 232, 255, 1.0f, 2.95f);
+            hudText(56.0f, 92.0f, "USES CAMPAIGN ROTATION", 170, 205, 230, 1.0f, 2.95f);
+        } else {
+            char thNum[32];
+            std::snprintf(thNum, sizeof(thNum), "MAP %d/%d%s", M.pickTheater + 1, MAX_THEATERS, M.pickTheater >= 55 ? " (NEW!)" : "");
+            hudText(54.0f, 81.0f, thNum, M.pickTheater >= 55 ? 95 : 155, M.pickTheater >= 55 ? 250 : 225, M.pickTheater >= 55 ? 185 : 255, 1.0f, 2.95f);
+            hudText(54.0f, 91.0f, THEATERS[M.pickTheater].name, 255, 232, 110, 1.0f, 2.95f);
+        }
+
+        hudRect(15.0f, 105.0f, 54.0f, 16.0f, 14, 34, 54, 31, 22, 2.78f);
+        hudBorder(15.0f, 105.0f, 54.0f, 16.0f, 80, 165, 215, 2.82f);
+        hudText(28.0f, 110.0f, "AUTO", 205, 238, 255, 1.0f, 2.95f);
+
+        hudRect(74.0f, 105.0f, 82.0f, 16.0f, 16, 56, 48, 31, 22, 2.78f);
+        hudBorder(74.0f, 105.0f, 82.0f, 16.0f, 75, 245, 185, 2.82f);
+        hudText(82.0f, 110.0f, "NEW BIOMES!", 105, 255, 200, 1.0f, 2.95f);
+
+        hudRect(161.0f, 105.0f, 80.0f, 16.0f, 44, 34, 72, 31, 22, 2.78f);
+        hudBorder(161.0f, 105.0f, 80.0f, 16.0f, 185, 145, 255, 2.82f);
+        hudText(171.0f, 110.0f, "PREVIEW 3D", 220, 195, 255, 1.0f, 2.95f);
+
+        bool s2 = (M.sel == 2);
+        hudRect(24.0f, 134.0f, 208.0f, 30.0f, s2 ? 22 : 14, s2 ? 78 : 56, s2 ? 66 : 48, 30, 22, 2.74f);
+        hudBorder(24.0f, 134.0f, 208.0f, 30.0f, 80, 250, 185, 2.78f);
+        hudText(73.0f, 145.0f, "DEPLOY FLEET - LAUNCH!", 255, 240, 115, 1.25f, 2.95f);
+
+        hudText(10.0f, 180.0f, "L/R:BIOME  LEFT/RIGHT:STAGE  A:DEPLOY", 175, 220, 245, 1.0f, 2.95f);
+        return;
+    }
+
+    if (M.page == MP_OPTIONS) {
+        hudText(6.0f, 6.0f, "OPTIONS + SETTINGS", 195, 165, 255, 1.0f, 2.95f);
+        const char* optNames[4] = {
+            "AUDIO + RADIO COMMS",
+            "DEFAULT CAMERA VIEW",
+            "MISSILE FOLLOW-CAM",
+            "SAVE PROGRESS NOW"
+        };
+        const char* optVals[4] = {
+            gAudioOn ? "ON" : "OFF",
+            gPref25D ? "2.5D DEPTH" : "TOP-DOWN",
+            gPrefFollowCam ? "ON (RARE)" : "OFF",
+            (M.saveFlashFrames > 0) ? "SAVED!" : (gFatOk ? "SD READY" : "RAM ONLY")
+        };
+        const bool optHi[4] = { gAudioOn, gPref25D, gPrefFollowCam, gFatOk || (M.saveFlashFrames > 0) };
+
+        for (int i = 0; i < 4; ++i) {
+            float by = 28.0f + i * 33.0f;
+            bool sel = (M.sel == i);
+            hudRect(14.0f, by, 228.0f, 26.0f, sel ? 18 : 8, sel ? 50 : 22, sel ? 78 : 38, sel ? 29 : 25, 21 + (i & 1), 2.70f);
+            hudBorder(14.0f, by, 228.0f, 26.0f, sel ? 110 : 44, sel ? 225 : 96, sel ? 255 : 138, 2.75f);
+            hudText(22.0f, by + 10.0f, optNames[i], 230, 242, 255, 1.0f, 2.95f);
+
+            int vLen = (int)std::strlen(optVals[i]);
+            hudText(234.0f - (float)(vLen * 4), by + 10.0f, optVals[i],
+                    optHi[i] ? 85 : 240, optHi[i] ? 245 : 115, optHi[i] ? 185 : 120, 1.0f, 2.95f);
+        }
+        hudText(18.0f, 180.0f, "TAP SETTING OR PRESS A TO TOGGLE", 175, 220, 245, 1.0f, 2.95f);
+        return;
+    }
+
+    hudText(6.0f, 6.0f, "CONTROLS + ARSENAL GUIDE", 125, 232, 255, 1.0f, 2.95f);
+
+    hudRect(10.0f, 24.0f, 236.0f, 68.0f, 8, 22, 38, 28, 21, 2.70f);
+    hudBorder(10.0f, 24.0f, 236.0f, 68.0f, 55, 145, 200, 2.75f);
+    hudText(16.0f, 29.0f, "CONTROLS:", 255, 225, 100, 1.0f, 2.95f);
+    hudText(16.0f, 40.0f, "TOUCH / A : FIRE - DRAG: PAN ZOOMED", 215, 240, 255, 1.0f, 2.95f);
+    hudText(16.0f, 50.0f, "Z+/Z- L/R : 3D ZOOM / FOLLOW ANGLE", 215, 240, 255, 1.0f, 2.95f);
+    hudText(16.0f, 60.0f, "X : SWITCH BOARD - B : 2.5D/TOP SKIP", 215, 240, 255, 1.0f, 2.95f);
+    hudText(16.0f, 70.0f, "Y : AUDIO ON/OFF - SELECT : WEAPON", 215, 240, 255, 1.0f, 2.95f);
+    hudText(16.0f, 80.0f, "START / MENU : PAUSE + SAVE SLOTS", 130, 240, 195, 1.0f, 2.95f);
+
+    hudRect(10.0f, 98.0f, 236.0f, 68.0f, 8, 22, 38, 28, 21, 2.70f);
+    hudBorder(10.0f, 98.0f, 236.0f, 68.0f, 75, 215, 175, 2.75f);
+    hudText(16.0f, 103.0f, "ARSENAL + MILESTONES:", 95, 245, 185, 1.0f, 2.95f);
+    hudText(16.0f, 114.0f, "CAN:INF  SNR:STG 50  TRP:STG 54", 215, 240, 255, 1.0f, 2.95f);
+    hudText(16.0f, 124.0f, "SLV:STG 58  JET:STG 62  SAT:STG 66", 215, 240, 255, 1.0f, 2.95f);
+    hudText(16.0f, 134.0f, "STG 30: SEA MINES   STG 55: CRATES", 255, 215, 115, 1.0f, 2.95f);
+    hudText(16.0f, 144.0f, "TIP: HIT STREAKS EARN BONUS CHARGES!", 150, 225, 255, 1.0f, 2.95f);
+    hudText(16.0f, 154.0f, "TIP: TAP SHIPS ON TURN 0 TO ROTATE!", 150, 225, 255, 1.0f, 2.95f);
+
+    hudText(42.0f, 180.0f, "PRESS B OR TAP < BACK TO RETURN", 175, 220, 245, 1.0f, 2.95f);
+}
+
+static void renderPauseOverlay3D() {
+    hudRect(0.0f, 0.0f, 256.0f, 192.0f, 2, 8, 16, 17, 25, 3.25f);
+    hudRect(34.0f, 22.0f, 188.0f, 146.0f, 8, 22, 38, 30, 26, 3.30f);
+    hudBorder(34.0f, 22.0f, 188.0f, 146.0f, 88, 215, 255, 3.34f);
+
+    hudText(92.0f, 29.0f, "BATTLE PAUSED", 255, 232, 105, 1.4f, 3.45f);
+    char sub[32];
+    std::snprintf(sub, sizeof(sub), "SLOT %d  STAGE %d", gActiveSlot + 1, G.stage);
+    hudText(96.0f, 43.0f, sub, 135, 225, 255, 1.0f, 3.45f);
+
+    const char* items[4] = {
+        "RESUME BATTLE",
+        "RESTART STAGE",
+        "OPTIONS + CAMERA",
+        "SAVE + MAIN MENU"
+    };
+    const u8 ir[4] = { 80, 255, 195, 255 };
+    const u8 ig[4] = { 245, 210, 160, 120 };
+    const u8 ib[4] = { 180, 95,  255, 130 };
+
+    for (int i = 0; i < 4; ++i) {
+        float by = 56.0f + i * 26.0f;
+        bool sel = (M.pauseSel == i);
+        hudRect(46.0f, by, 164.0f, 21.0f, sel ? 20 : 12, sel ? 60 : 30, sel ? 92 : 48, 31, 27, 3.38f);
+        hudBorder(46.0f, by, 164.0f, 21.0f, sel ? ir[i] : 46, sel ? ig[i] : 98, sel ? ib[i] : 138, 3.41f);
+        if (sel) hudText(52.0f, by + 8.0f, ">", ir[i], ig[i], ib[i], 1.0f, 3.46f);
+        hudText(62.0f, by + 8.0f, items[i], sel ? 255 : 215, sel ? 255 : 235, sel ? 255 : 250, 1.0f, 3.46f);
+    }
+}
+
+static void renderTopMenuScreen() {
+    fillRect(fbTop, 0, 0, SCR_W, SCR_H, rgb8(5, 14, 26));
+    for (int gy = 44; gy < 176; gy += 16) fillRect(fbTop, 4, gy, SCR_W - 8, 1, rgb8(9, 24, 42));
+
+    fillRect(fbTop, 0, 0, SCR_W, 40, rgb8(9, 26, 46));
+    fillRect(fbTop, 0, 40, SCR_W, 1, rgb8(48, 128, 182));
+    drawText(fbTop, 53, 8,  "NAVAL BATTLESHIP 3D", rgb8(24, 52, 82), 2);
+    drawText(fbTop, 52, 7,  "NAVAL BATTLESHIP 3D", rgb8(115, 232, 255), 2);
+    drawText(fbTop, 56, 27, "ARMADA COMMAND EDITION - 65 THEATERS", rgb8(255, 222, 108), 1);
+
+    fillRect(fbTop, 6, 46, 152, 128, rgb8(8, 22, 38));
+    drawRect(fbTop, 6, 46, 152, 128, rgb8(40, 96, 140));
+    fillRect(fbTop, 7, 47, 150, 12, rgb8(14, 38, 62));
+
+    char buf[44];
+    if (M.page == MP_STAGE_SELECT) {
+        drawText(fbTop, 11, 50, "MISSION BRIEFING", rgb8(255, 225, 105));
+        int st = M.pickStage;
+        int thIdx = (M.pickTheater >= 0) ? M.pickTheater : G.theaterOrder[(st - 1) % MAX_THEATERS];
+        const TheaterDef& th = THEATERS[thIdx];
+        int gn = G.gridForStage(st);
+        int ships = (st <= 4) ? 4 : ((st <= 9) ? 5 : ((st <= 14) ? 6 : 7));
+
+        std::snprintf(buf, sizeof(buf), "STAGE:%d  GRID:%dX%d", st, gn, gn);
+        drawText(fbTop, 11, 64, buf, rgb8(230, 245, 255));
+        std::snprintf(buf, sizeof(buf), "FLEET:%d SHIPS EACH", ships);
+        drawText(fbTop, 11, 74, buf, rgb8(165, 220, 250));
+        drawText(fbTop, 11, 86, "THEATER:", rgb8(120, 175, 210));
+        drawText(fbTop, 11, 95, th.name, thIdx >= 55 ? rgb8(95, 250, 185) : rgb8(255, 230, 115));
+        std::snprintf(buf, sizeof(buf), "BIOME:%s", REGION_NAME[(int)th.region]);
+        drawText(fbTop, 11, 106, buf, rgb8(135, 230, 255));
+        std::snprintf(buf, sizeof(buf), "WX:%s / %s", WX_NAME[th.wx[0]], WX_NAME[th.wx[1]]);
+        drawText(fbTop, 11, 116, buf, rgb8(190, 220, 240));
+
+        fillRect(fbTop, 11, 126, 142, 1, rgb8(32, 74, 108));
+        drawText(fbTop, 11, 131, "UNLOCKED GEAR:", rgb8(120, 185, 215));
+        std::snprintf(buf, sizeof(buf), "CAN %s%s%s%s%s",
+                      st >= 50 ? "SNR " : "", st >= 54 ? "TRP " : "",
+                      st >= 58 ? "SLV " : "", st >= 62 ? "JET " : "", st >= 66 ? "SAT" : "");
+        drawText(fbTop, 11, 141, buf, rgb8(90, 245, 185));
+        std::snprintf(buf, sizeof(buf), "MINES:%s  CRATES:%s", st >= 30 ? "ON" : "NO", st >= 55 ? "ON" : "NO");
+        drawText(fbTop, 11, 152, buf, rgb8(255, 195, 105));
+        std::snprintf(buf, sizeof(buf), "SMART ENEMY AI:%s", st >= 60 ? "ACTIVE" : "STD");
+        drawText(fbTop, 11, 162, buf, st >= 60 ? rgb8(255, 110, 120) : rgb8(165, 200, 220));
+    } else if (M.page == MP_OPTIONS) {
+        drawText(fbTop, 11, 50, "SYSTEM + PREFERENCES", rgb8(195, 165, 255));
+        std::snprintf(buf, sizeof(buf), "AUDIO/RADIO : %s", gAudioOn ? "ENABLED" : "MUTED");
+        drawText(fbTop, 11, 66, buf, gAudioOn ? rgb8(90, 245, 185) : rgb8(245, 115, 125));
+        std::snprintf(buf, sizeof(buf), "CAMERA MODE : %s", gPref25D ? "2.5D DEPTH" : "TOP-DOWN");
+        drawText(fbTop, 11, 78, buf, rgb8(140, 232, 255));
+        std::snprintf(buf, sizeof(buf), "FOLLOW-CAM  : %s", gPrefFollowCam ? "ON (RARE)" : "DISABLED");
+        drawText(fbTop, 11, 90, buf, gPrefFollowCam ? rgb8(255, 224, 100) : rgb8(170, 185, 200));
+        fillRect(fbTop, 11, 103, 142, 1, rgb8(32, 74, 108));
+        std::snprintf(buf, sizeof(buf), "3D MODELS   : %lu HD", (unsigned long)gGfxCount);
+        drawText(fbTop, 11, 110, buf, rgb8(180, 230, 255));
+        std::snprintf(buf, sizeof(buf), "AUDIO CLIPS : %lu PCM", (unsigned long)gSfxCount);
+        drawText(fbTop, 11, 122, buf, rgb8(180, 230, 255));
+        std::snprintf(buf, sizeof(buf), "BIOMES/MAPS : 22 / %d", MAX_THEATERS);
+        drawText(fbTop, 11, 134, buf, rgb8(95, 245, 185));
+        std::snprintf(buf, sizeof(buf), "STORAGE     : %s", gFatOk ? "SD AUTO-SAVE" : "RAM SESSION");
+        drawText(fbTop, 11, 148, buf, gFatOk ? rgb8(85, 245, 180) : rgb8(245, 200, 95));
+        drawText(fbTop, 11, 161, "ALL SETTINGS AUTO-SAVED", rgb8(140, 185, 215));
+    } else if (M.page == MP_GUIDE) {
+        drawText(fbTop, 11, 50, "COMMANDER FIELD TIPS", rgb8(95, 245, 185));
+        drawText(fbTop, 11, 65, "1. DIRECT HITS GRANT +1", rgb8(225, 242, 255));
+        drawText(fbTop, 11, 74, "   BONUS SHOT (UP TO 2).", rgb8(165, 210, 235));
+        drawText(fbTop, 11, 88, "2. HIT STREAKS REFILL", rgb8(225, 242, 255));
+        drawText(fbTop, 11, 97, "   SPECIAL WEAPONS!", rgb8(255, 224, 105));
+        drawText(fbTop, 11, 111, "3. SONAR REVEALS HIDDEN", rgb8(225, 242, 255));
+        drawText(fbTop, 11, 120, "   SEA MINES + SHIPS.", rgb8(95, 245, 185));
+        drawText(fbTop, 11, 134, "4. SHOOT SUPPLY CRATES", rgb8(225, 242, 255));
+        drawText(fbTop, 11, 143, "   TO REPAIR OR RELOAD!", rgb8(135, 225, 255));
+        drawText(fbTop, 11, 158, "5. L+R DURING FOLLOW-CAM", rgb8(255, 215, 110));
+        drawText(fbTop, 11, 166, "   SWITCHES CAMERA ANGLE.", rgb8(170, 210, 235));
+    } else {
+        int showSlot = (M.page == MP_SLOTS) ? (M.sel % SAVE_SLOTS) : gActiveSlot;
+        const SaveSlot& s = gSlots[showSlot];
+        std::snprintf(buf, sizeof(buf), "SLOT %d DOSSIER%s", showSlot + 1, (showSlot == gActiveSlot ? " (ACT)" : ""));
+        drawText(fbTop, 11, 50, buf, rgb8(120, 232, 255));
+
+        if (s.used) {
+            std::snprintf(buf, sizeof(buf), "CURRENT STAGE : %d / 100", s.stage);
+            drawText(fbTop, 11, 66, buf, rgb8(255, 230, 105));
+            std::snprintf(buf, sizeof(buf), "MAX UNLOCKED  : STAGE %d", s.maxStage);
+            drawText(fbTop, 11, 78, buf, rgb8(95, 245, 185));
+            std::snprintf(buf, sizeof(buf), "BEST SCORE    : %d", s.bestScore);
+            drawText(fbTop, 11, 90, buf, rgb8(140, 232, 255));
+            std::snprintf(buf, sizeof(buf), "VICTORIES     : %d", s.totalWins);
+            drawText(fbTop, 11, 102, buf, rgb8(215, 240, 255));
+            std::snprintf(buf, sizeof(buf), "SHIPS SUNK    : %d", s.totalSunk);
+            drawText(fbTop, 11, 114, buf, rgb8(255, 140, 110));
+            drawText(fbTop, 11, 128, "LAST THEATER:", rgb8(125, 178, 210));
+            drawText(fbTop, 11, 138, THEATERS[s.lastTheater % MAX_THEATERS].name, rgb8(255, 224, 110));
+
+            drawText(fbTop, 11, 152, "CAMPAIGN PROGRESS:", rgb8(140, 190, 220));
+            fillRect(fbTop, 11, 161, 140, 7, rgb8(14, 34, 54));
+            drawRect(fbTop, 11, 161, 140, 7, rgb8(50, 125, 170));
+            int pw = (s.maxStage * 138) / 100;
+            if (pw < 3) pw = 3;
+            fillRect(fbTop, 12, 162, pw, 5, rgb8(70, 240, 178));
+        } else {
+            drawText(fbTop, 11, 74,  "EMPTY CAMPAIGN SLOT", rgb8(180, 208, 230));
+            drawText(fbTop, 11, 90,  "READY FOR DEPLOYMENT!", rgb8(95, 245, 185));
+            drawText(fbTop, 11, 108, "START A NEW CAMPAIGN", rgb8(165, 205, 235));
+            drawText(fbTop, 11, 118, "FROM STAGE 1 ACROSS 65", rgb8(165, 205, 235));
+            drawText(fbTop, 11, 128, "UNIQUE 3D SEA THEATERS.", rgb8(165, 205, 235));
+            drawText(fbTop, 11, 148, "PROGRESS AUTO-SAVES TO", rgb8(255, 220, 110));
+            drawText(fbTop, 11, 158, "THIS SLOT AUTOMATICALLY.", rgb8(255, 220, 110));
+        }
+    }
+
+    fillRect(fbTop, 164, 46, 86, 128, rgb8(8, 22, 38));
+    drawRect(fbTop, 164, 46, 86, 128, rgb8(40, 96, 140));
+    int rcx = 207, rcy = 84, rr = 27;
+    fillCircleA(fbTop, rcx, rcy, rr, rgb8(5, 34, 30), 31);
+    drawCircleA(fbTop, rcx, rcy, rr, rgb8(52, 235, 172), 26);
+    drawCircleA(fbTop, rcx, rcy, 18, rgb8(28, 125, 98), 20);
+    drawCircleA(fbTop, rcx, rcy, 9,  rgb8(24, 96, 78), 18);
+    drawLine(fbTop, rcx - rr, rcy, rcx + rr, rcy, rgb8(18, 78, 64), 16);
+    drawLine(fbTop, rcx, rcy - rr, rcx, rcy + rr, rgb8(18, 78, 64), 16);
+    float rad = G.radarDeg * 0.017453f;
+    drawLine(fbTop, rcx, rcy, rcx + (int)(fastCos(rad) * rr), rcy + (int)(fastSin(rad) * rr), rgb8(95, 255, 200));
+    fillCircleA(fbTop, rcx + 11, rcy - 9, 2, rgb8(255, 110, 110), 26);
+    fillCircleA(fbTop, rcx - 12, rcy + 7, 2, rgb8(95, 255, 195), 26);
+
+    fillRect(fbTop, 168, 117, 78, 1, rgb8(36, 80, 116));
+    std::snprintf(buf, sizeof(buf), "SLOTS : %d/3", countUsedSlots());
+    drawText(fbTop, 170, 123, buf, rgb8(140, 232, 255));
+    std::snprintf(buf, sizeof(buf), "BIOMES: 22");
+    drawText(fbTop, 170, 134, buf, rgb8(95, 245, 185));
+    std::snprintf(buf, sizeof(buf), "SAVE  : %s", gFatOk ? "SD OK" : "RAM");
+    drawText(fbTop, 170, 145, buf, gFatOk ? rgb8(85, 242, 180) : rgb8(245, 200, 95));
+    drawText(fbTop, 170, 159, "A.R. GRAPHICS", rgb8(115, 175, 210));
+
+    fillRect(fbTop, 0, 179, SCR_W, 13, rgb8(10, 28, 48));
+    fillRect(fbTop, 0, 179, SCR_W, 1, rgb8(48, 120, 170));
+    const char* tip = "READY FOR ORDERS - SELECT AN OPERATION BELOW";
+    if (M.page == MP_SLOTS) tip = "3 INDEPENDENT SAVE SLOTS WITH AUTO-SAVE TO SD";
+    else if (M.page == MP_STAGE_SELECT) tip = "EXPLORE 65 THEATERS + 5 BRAND-NEW 3D BIOMES!";
+    else if (M.page == MP_OPTIONS) tip = "CUSTOMIZE AUDIO, CAMERA ANGLE + FOLLOW-CAM";
+    else if (M.page == MP_GUIDE) tip = "MASTER ALL 6 WEAPONS ACROSS 100 NAVAL STAGES";
+    drawText(fbTop, 6, 183, tip, rgb8(238, 246, 255));
+}
+
+static void handleMenuAction(int itemIdx) {
+    if (M.page == MP_MAIN) {
+        MainMenuAction acts[5];
+        int visCnt = buildVisibleMainMenu(acts);
+        if (itemIdx < 0 || itemIdx >= visCnt) return;
+        MainMenuAction act = acts[itemIdx];
+        playSynth(fbCrate, sizeof(fbCrate), 13400, 72);
+        if (act == MMA_PLAY) {
+            bool hasSave = (countUsedSlots() > 0);
+            if (hasSave) {
+                int st = gSlots[gActiveSlot].stage;
+                launchBattleFromMenu(gActiveSlot, st, -1, false, false);
+            } else {
+                launchBattleFromMenu(0, 1, -1, true, false);
+            }
+        } else if (act == MMA_SLOTS) {
+            M.page = MP_SLOTS; M.sel = gActiveSlot; M.confirmDelSlot = -1;
+        } else if (act == MMA_STAGE_BIOME) {
+            if (!isStageBiomeSelectUnlocked()) return;
+            M.page = MP_STAGE_SELECT; M.sel = 0;
+            M.pickStage = gSavedStage;
+            if (!M.freeSkirmish && M.pickStage > gMaxStage) M.pickStage = gMaxStage;
+        } else if (act == MMA_OPTIONS) {
+            M.page = MP_OPTIONS; M.sel = 0; M.fromPause = false;
+        } else if (act == MMA_GUIDE) {
+            M.page = MP_GUIDE; M.sel = 0;
+        }
+    } else if (M.page == MP_SLOTS) {
+        int sIdx = itemIdx % SAVE_SLOTS;
+        M.confirmDelSlot = -1;
+        playSynth(fbCrate, sizeof(fbCrate), 13600, 78);
+        if (gSlots[sIdx].used) {
+            launchBattleFromMenu(sIdx, gSlots[sIdx].stage, -1, false, false);
+        } else {
+            launchBattleFromMenu(sIdx, 1, -1, true, false);
+        }
+    } else if (M.page == MP_STAGE_SELECT) {
+        if (!isStageBiomeSelectUnlocked()) { M.page = MP_MAIN; M.sel = 0; return; }
+        playSynth(fbCrate, sizeof(fbCrate), 13800, 80);
+        if (itemIdx == 2) {
+            launchBattleFromMenu(gActiveSlot, M.pickStage, M.pickTheater, !gSlots[gActiveSlot].used, M.freeSkirmish);
+        } else if (itemIdx == 0) {
+            M.freeSkirmish = !M.freeSkirmish;
+            if (!M.freeSkirmish && M.pickStage > gMaxStage) M.pickStage = gMaxStage;
+        } else if (itemIdx == 1) {
+            int pvTh = (M.pickTheater >= 0) ? M.pickTheater : G.theaterOrder[(M.pickStage - 1) % MAX_THEATERS];
+            G.initStage(M.pickStage, false, pvTh);
+            gCam.targetZoom = 1.15f; gCam.zoom = 1.15f;
+        }
+    } else if (M.page == MP_OPTIONS) {
+        playSynth(fbCrate, sizeof(fbCrate), 13000, 68);
+        if (itemIdx == 0) {
+            gAudioOn = !gAudioOn;
+            updateAudioAmbience(SFX_NONE);
+            writeAllSaveSlots(gAudioOn);
+        } else if (itemIdx == 1) {
+            gPref25D = !gPref25D;
+            gCam.mode25D = gPref25D;
+            writeAllSaveSlots(gAudioOn);
+        } else if (itemIdx == 2) {
+            gPrefFollowCam = !gPrefFollowCam;
+            gCam.followEnabled = gPrefFollowCam;
+            writeAllSaveSlots(gAudioOn);
+        } else if (itemIdx == 3) {
+            writeAllSaveSlots(gAudioOn);
+            M.saveFlashFrames = 90;
+        }
+    }
+}
+
+static void stepMenuFrame(u32 kd, bool newTouch, int tx, int ty) {
+    M.menuTime += 1.0f / 60.0f;
+    if (M.saveFlashFrames > 0) M.saveFlashFrames--;
+
+    if (!isStageBiomeSelectUnlocked()) {
+        M.freeSkirmish = false;
+        M.pickTheater = -1;
+        if (M.page == MP_STAGE_SELECT) {
+            M.page = MP_MAIN;
+            M.sel = 0;
+        }
+    }
+
+    gCam.panX = fastSin(M.menuTime * 0.24f) * 0.72f;
+    gCam.panZ = fastCos(M.menuTime * 0.19f) * 0.52f;
+    G.stepSim(1.0f / 60.0f);
+
+    if (newTouch && M.page != MP_MAIN && tx >= 204 && ty <= 18) {
+        playSynth(fbCrate, sizeof(fbCrate), 11200, 62);
+        M.confirmDelSlot = -1;
+        if (M.fromPause) { M.state = APP_PAUSE; M.fromPause = false; }
+        else { M.page = MP_MAIN; M.sel = 0; }
+        return;
+    }
+
+    if (kd & KEY_B) {
+        if (M.page != MP_MAIN) {
+            playSynth(fbCrate, sizeof(fbCrate), 11200, 62);
+            M.confirmDelSlot = -1;
+            if (M.fromPause) { M.state = APP_PAUSE; M.fromPause = false; }
+            else { M.page = MP_MAIN; M.sel = 0; }
+        }
+        return;
+    }
+
+    if (M.page == MP_MAIN) {
+        MainMenuAction acts[5];
+        int visCnt = buildVisibleMainMenu(acts);
+        if (M.sel >= visCnt) M.sel = visCnt - 1;
+        if (kd & KEY_UP)   { M.sel = (M.sel + visCnt - 1) % visCnt; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
+        if (kd & KEY_DOWN) { M.sel = (M.sel + 1) % visCnt; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
+        if (kd & (KEY_A | KEY_START)) handleMenuAction(M.sel);
+        if (newTouch && tx >= 18 && tx <= 238) {
+            int startY = (visCnt == 4) ? 33 : 25;
+            int stepY  = (visCnt == 4) ? 34 : 29;
+            for (int i = 0; i < visCnt; ++i) {
+                int by = startY + i * stepY;
+                if (ty >= by && ty <= by + 24) {
+                    M.sel = i;
+                    handleMenuAction(i);
+                    break;
+                }
+            }
+        }
+    } else if (M.page == MP_SLOTS) {
+        if (kd & KEY_UP)   { M.sel = (M.sel + SAVE_SLOTS - 1) % SAVE_SLOTS; M.confirmDelSlot = -1; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
+        if (kd & KEY_DOWN) { M.sel = (M.sel + 1) % SAVE_SLOTS; M.confirmDelSlot = -1; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
+        if (kd & (KEY_A | KEY_START)) handleMenuAction(M.sel);
+        if (kd & KEY_X) {
+            if (gSlots[M.sel].used) {
+                if (M.confirmDelSlot == M.sel) {
+                    deleteSaveSlot(M.sel, gAudioOn);
+                    M.confirmDelSlot = -1;
+                    playSynth(fbHit, sizeof(fbHit), 12000, 80);
+                } else {
+                    M.confirmDelSlot = M.sel;
+                    playSynth(fbCrate, sizeof(fbCrate), 10200, 62);
+                }
+            }
+        }
+        if (newTouch) {
+            for (int i = 0; i < SAVE_SLOTS; ++i) {
+                int cy = 24 + i * 48;
+                if (ty >= cy && ty <= cy + 42) {
+                    M.sel = i;
+                    if (tx >= 202 && tx <= 250) {
+                        if (gSlots[i].used) {
+                            if (M.confirmDelSlot == i) {
+                                deleteSaveSlot(i, gAudioOn);
+                                M.confirmDelSlot = -1;
+                                playSynth(fbHit, sizeof(fbHit), 12000, 80);
+                            } else {
+                                M.confirmDelSlot = i;
+                                playSynth(fbCrate, sizeof(fbCrate), 10200, 62);
+                            }
+                        } else {
+                            handleMenuAction(i);
+                        }
+                    } else if (tx >= 8 && tx <= 200) {
+                        handleMenuAction(i);
+                    }
+                    break;
+                }
+            }
+        }
+    } else if (M.page == MP_STAGE_SELECT) {
+        int maxLim = M.freeSkirmish ? 100 : gMaxStage;
+        if (M.pickStage > maxLim) M.pickStage = maxLim;
+        if (M.pickStage < 1) M.pickStage = 1;
+
+        if (kd & KEY_UP)   { M.sel = (M.sel + 2) % 3; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
+        if (kd & KEY_DOWN) { M.sel = (M.sel + 1) % 3; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
+        if (kd & KEY_LEFT) {
+            if (M.sel == 0) { M.pickStage = (M.pickStage > 1) ? (M.pickStage - 1) : maxLim; }
+            else            { M.pickTheater = (M.pickTheater <= -1) ? (MAX_THEATERS - 1) : (M.pickTheater - 1); }
+            playSynth(fbCrate, sizeof(fbCrate), 11800, 48);
+        }
+        if (kd & KEY_RIGHT) {
+            if (M.sel == 0) { M.pickStage = (M.pickStage < maxLim) ? (M.pickStage + 1) : 1; }
+            else            { M.pickTheater = (M.pickTheater >= MAX_THEATERS - 1) ? -1 : (M.pickTheater + 1); }
+            playSynth(fbCrate, sizeof(fbCrate), 12600, 48);
+        }
+        if (kd & KEY_L) { M.pickTheater = (M.pickTheater <= -1) ? (MAX_THEATERS - 1) : (M.pickTheater - 1); playSynth(fbCrate, sizeof(fbCrate), 11800, 48); }
+        if (kd & KEY_R) { M.pickTheater = (M.pickTheater >= MAX_THEATERS - 1) ? -1 : (M.pickTheater + 1); playSynth(fbCrate, sizeof(fbCrate), 12600, 48); }
+        if (kd & KEY_START) handleMenuAction(2);
+        else if (kd & KEY_A) handleMenuAction(M.sel);
+
+        if (newTouch) {
+            if (ty >= 27 && ty <= 48) {
+                M.sel = 0;
+                if (tx >= 14 && tx <= 44)       { M.pickStage = (M.pickStage > 10) ? (M.pickStage - 10) : 1; playSynth(fbCrate, sizeof(fbCrate), 11400, 52); }
+                else if (tx >= 46 && tx <= 72)  { M.pickStage = (M.pickStage > 1) ? (M.pickStage - 1) : maxLim; playSynth(fbCrate, sizeof(fbCrate), 11800, 52); }
+                else if (tx >= 184 && tx <= 210){ M.pickStage = (M.pickStage < maxLim) ? (M.pickStage + 1) : 1; playSynth(fbCrate, sizeof(fbCrate), 12600, 52); }
+                else if (tx >= 212 && tx <= 242){ M.pickStage = (M.pickStage + 10 <= maxLim) ? (M.pickStage + 10) : maxLim; playSynth(fbCrate, sizeof(fbCrate), 13000, 52); }
+            } else if (ty >= 49 && ty <= 66 && tx >= 14 && tx <= 242) {
+                M.sel = 0;
+                M.freeSkirmish = !M.freeSkirmish;
+                if (!M.freeSkirmish && M.pickStage > gMaxStage) M.pickStage = gMaxStage;
+                playSynth(fbCrate, sizeof(fbCrate), 13200, 58);
+            } else if (ty >= 77 && ty <= 101) {
+                M.sel = 1;
+                if (tx >= 14 && tx <= 44)       { M.pickTheater = (M.pickTheater <= -1) ? (MAX_THEATERS - 1) : (M.pickTheater - 1); playSynth(fbCrate, sizeof(fbCrate), 11800, 52); }
+                else if (tx >= 212 && tx <= 242){ M.pickTheater = (M.pickTheater >= MAX_THEATERS - 1) ? -1 : (M.pickTheater + 1); playSynth(fbCrate, sizeof(fbCrate), 12600, 52); }
+            } else if (ty >= 104 && ty <= 124) {
+                M.sel = 1;
+                if (tx >= 14 && tx <= 70) {
+                    M.pickTheater = -1;
+                    playSynth(fbCrate, sizeof(fbCrate), 12000, 54);
+                } else if (tx >= 72 && tx <= 158) {
+                    if (M.pickTheater < 55 || M.pickTheater >= MAX_THEATERS - 1) M.pickTheater = 55;
+                    else M.pickTheater++;
+                    playSynth(fbCrate, sizeof(fbCrate), 14000, 58);
+                } else if (tx >= 160 && tx <= 242) {
+                    int pvTh = (M.pickTheater >= 0) ? M.pickTheater : G.theaterOrder[(M.pickStage - 1) % MAX_THEATERS];
+                    G.initStage(M.pickStage, false, pvTh);
+                    gCam.targetZoom = 1.15f; gCam.zoom = 1.15f;
+                    playSynth(fbCrate, sizeof(fbCrate), 13600, 62);
+                }
+            } else if (ty >= 132 && ty <= 166 && tx >= 22 && tx <= 234) {
+                M.sel = 2;
+                handleMenuAction(2);
+            }
+        }
+    } else if (M.page == MP_OPTIONS) {
+        if (kd & KEY_UP)   { M.sel = (M.sel + 3) % 4; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
+        if (kd & KEY_DOWN) { M.sel = (M.sel + 1) % 4; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
+        if (kd & (KEY_A | KEY_LEFT | KEY_RIGHT)) handleMenuAction(M.sel);
+        if (newTouch && tx >= 14 && tx <= 242) {
+            for (int i = 0; i < 4; ++i) {
+                int by = 28 + i * 33;
+                if (ty >= by && ty <= by + 26) {
+                    M.sel = i;
+                    handleMenuAction(i);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static void executePauseAction(int idx) {
+    playSynth(fbCrate, sizeof(fbCrate), 13200, 72);
+    if (idx == 0) {
+        M.state = APP_PLAYING;
+    } else if (idx == 1) {
+        M.state = APP_PLAYING;
+        G.initStage(G.stage, false, G.theaterIdx);
+    } else if (idx == 2) {
+        M.state = APP_MENU;
+        M.page = MP_OPTIONS;
+        M.fromPause = true;
+        M.sel = 0;
+    } else if (idx == 3) {
+        if (gSkirmishRun) writeAllSaveSlots(gAudioOn);
+        else saveProgress(G.stage, gBestScore, gAudioOn, G.theaterIdx);
+        enterMainMenu(false);
+    }
 }
 
 
@@ -4272,12 +5242,9 @@ int main() {
     // Show Top Screen A.R. graphics Logo + Bottom Screen Nintendo DS Health & Safety Warning
     runBootSplash(vramTop);
 
-    G.initStage(gSavedStage, false);
-    if (loadedSave && (gSavedStage > 1 || gBestScore > 0)) {
-        char buf[56];
-        std::snprintf(buf, sizeof(buf), "RESUMED STAGE %d | BEST SCORE: %d", gSavedStage, gBestScore);
-        G.setTicker(buf);
-    }
+    (void)loadedSave;
+    // Boot directly into the Live 3D Dual-Screen Main Menu!
+    enterMainMenu(true);
 
     touchPosition touch;
     bool touchActive = false;
@@ -4288,11 +5255,88 @@ int main() {
     uint32_t frameNum = 0;
 
     while (1) {
+        gInMenuMode = (M.state == APP_MENU);
         scanKeys();
         u32 kd = keysDown();
         u32 kh = keysHeld();
         bool forceTop = (kd != 0);
 
+        if (M.state == APP_MENU) {
+            bool newTap = false;
+            int tapX = 0, tapY = 0;
+            if (kh & KEY_TOUCH) {
+                touchRead(&touch);
+                if (touch.px != 0 || touch.py != 0) {
+                    if (!touchActive) {
+                        touchActive = true;
+                        newTap = true;
+                        tapX = touch.px;
+                        tapY = touch.py;
+                        forceTop = true;
+                    }
+                }
+            } else {
+                touchActive = false;
+            }
+
+            stepMenuFrame(kd, newTap, tapX, tapY);
+
+            render3DBottomScreen();
+            bool doTop = forceTop || ((frameNum & 1u) == 0u);
+            if (doTop) {
+                renderTopMenuScreen();
+                DC_FlushRange(fbTop, sizeof(fbTop));
+            }
+            glFlush(GL_TRANS_MANUALSORT);
+            swiWaitForVBlank();
+            if (doTop) dmaCopy(fbTop, vramTop, sizeof(fbTop));
+            frameNum++;
+            continue;
+        }
+
+        if (M.state == APP_PAUSE) {
+            if (kd & KEY_UP)   { M.pauseSel = (M.pauseSel + 3) % 4; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
+            if (kd & KEY_DOWN) { M.pauseSel = (M.pauseSel + 1) % 4; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
+            if (kd & (KEY_B | KEY_START)) { M.state = APP_PLAYING; playSynth(fbCrate, sizeof(fbCrate), 11400, 58); }
+            else if (kd & KEY_A) { executePauseAction(M.pauseSel); }
+
+            if (kh & KEY_TOUCH) {
+                touchRead(&touch);
+                if ((touch.px != 0 || touch.py != 0) && !touchActive) {
+                    touchActive = true;
+                    forceTop = true;
+                    if (touch.px >= 46 && touch.px <= 210) {
+                        for (int i = 0; i < 4; ++i) {
+                            int by = 56 + i * 26;
+                            if (touch.py >= by && touch.py <= by + 21) {
+                                M.pauseSel = i;
+                                executePauseAction(i);
+                                break;
+                            }
+                        }
+                    } else {
+                        M.state = APP_PLAYING;
+                        playSynth(fbCrate, sizeof(fbCrate), 11400, 58);
+                    }
+                }
+            } else {
+                touchActive = false;
+            }
+
+            render3DBottomScreen();
+            bool doTop = forceTop || ((frameNum & 1u) == 0u);
+            if (doTop) {
+                renderTopScreen();
+                DC_FlushRange(fbTop, sizeof(fbTop));
+            }
+            glFlush(GL_TRANS_MANUALSORT);
+            swiWaitForVBlank();
+            if (doTop) dmaCopy(fbTop, vramTop, sizeof(fbTop));
+            frameNum++;
+            continue;
+        }
+
+        // APP_PLAYING
         if (kd & KEY_UP) {
             if (--G.cursorR < 0) G.cursorR = G.gridN - 1;
             if (gCam.zoom > 1.05f) gCam.panZ = G.gridToWorldZ(G.cursorR + 0.5f) * 0.7f;
@@ -4311,19 +5355,28 @@ int main() {
         }
         if (kd & KEY_A) { G.fireAtCell(G.cursorC, G.cursorR); }
         if (kd & KEY_B) {
-            if (gCam.mode != CAM_TACTICAL) gCam.cancelCinematic();
-            else {
+            if (G.status != 0 && G.statusLockFrames <= 0) {
+                enterMainMenu(false);
+            } else if (gCam.mode != CAM_TACTICAL) {
+                gCam.cancelCinematic();
+            } else {
                 gCam.mode25D = !gCam.mode25D;
+                gPref25D = gCam.mode25D;
+                writeAllSaveSlots(gAudioOn);
                 G.setTicker(gCam.mode25D ? "CAMERA: 2.5D DEPTH VIEW" : "CAMERA: TOP-DOWN VIEW");
             }
         }
         if (kd & KEY_X) { G.showPlayerOnBot = !G.showPlayerOnBot; }
-        if (kd & KEY_Y) { gAudioOn = !gAudioOn; updateAudioAmbience(SFX_NONE); saveProgress(G.stage, gBestScore, gAudioOn); }
+        if (kd & KEY_Y) { gAudioOn = !gAudioOn; updateAudioAmbience(SFX_NONE); writeAllSaveSlots(gAudioOn); }
         if (kd & KEY_START) {
             if ((kh & KEY_L) && (kh & KEY_R)) {
                 resetProgress(gAudioOn);
                 G.initStage(1, false);
-                G.setTicker("SAVED PROGRESS RESET TO STAGE 1!");
+                G.setTicker("ACTIVE SLOT RESET TO STAGE 1!");
+            } else if (G.status == 0 && gCam.mode == CAM_TACTICAL) {
+                M.state = APP_PAUSE;
+                M.pauseSel = 0;
+                playSynth(fbCrate, sizeof(fbCrate), 13200, 62);
             } else {
                 G.initStage(G.stage, false);
             }
@@ -4358,7 +5411,7 @@ int main() {
                     touchStartY = touchPrevY = touch.py;
                     forceTop = true;
                     if (G.status != 0) {
-                        if (G.statusLockFrames <= 0) G.initStage(G.status == 1 ? G.stage + 1 : G.stage);
+                        if (G.statusLockFrames <= 0) G.initStage(G.status == 1 ? G.stage + 1 : G.stage, !gSkirmishRun, gSkirmishRun ? G.theaterIdx : -1);
                         touchConsumedByHud = true;
                     } else if (gCam.mode == CAM_MISSILE_FOLLOW || gCam.mode == CAM_IMPACT_SLOWMO) {
                         if (touch.px >= 196 && touch.py <= 22) {
