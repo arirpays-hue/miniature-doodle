@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 """
-Full-Catalog Nintendo DS NitroFS Asset Packer for Naval Battleship HD.
-Packs ALL 444 unique visual assets from naval_hd/ into nitrofiles/gfx.pak (RGB555)
-and ALL 133 audio assets from naval_audio/ into nitrofiles/sfx.pak (8-bit signed PCM 11025Hz),
-and generates source/asset_ids.h with compile-time GfxId and SfxId enums.
+Hardware 3D Nintendo DS NitroFS Asset Packer for Naval Battleship HD (V3D).
+Packs ALL 444 visual assets from naval_hd/ into nitrofiles/gfx3d.pak using native
+Nintendo DS GPU formats:
+  - fmt 0: GL_RGB256 opaque (128x128 biome seabeds, 256 colors)
+  - fmt 1: GL_RGB256 color0-transparent (128x32 / 64x32 HD warships, 255 colors)
+  - fmt 2: GL_RGB32_A3 (A3I5: 32 colors + 8 smooth alpha levels for water, caustics,
+           64x64 jumping dolphins, 64x64 wildlife, 64x64 8-frame explosions/splashes,
+           64x32 animated diving missiles, wakes, clouds, smoke & fire!)
+Also packs ALL 133 audio clips from naval_audio/ into nitrofiles/sfx.pak (8-bit PCM 11025Hz)
+and generates source/asset_ids.h.
 """
 import os, sys, io, re, wave, struct, shutil, subprocess, zipfile
 from PIL import Image
 
 OUT_DIR = "nitrofiles"
-OUT_GFX = os.path.join(OUT_DIR, "gfx.pak")
+OUT_GFX = os.path.join(OUT_DIR, "gfx3d.pak")
 OUT_SFX = os.path.join(OUT_DIR, "sfx.pak")
 OUT_H   = os.path.join("source", "asset_ids.h")
+
+SIZE_ENUM = {8: 0, 16: 1, 32: 2, 64: 3, 128: 4, 256: 5}
 
 class AssetSource:
     def __init__(self):
@@ -83,72 +91,153 @@ def sanitize_id(name):
 def rgb8_to_nds15(r, g, b):
     return 0x8000 | ((r >> 3) & 31) | (((g >> 3) & 31) << 5) | (((b >> 3) & 31) << 10)
 
-def target_spec_for_gfx(stem):
+def spec_for_3d_tex(stem):
+    """Returns (w, h, fmt, crop_bbox, fixed_alpha_scale).
+       fmt: 0=RGB256_OPAQUE, 1=RGB256_KEY0, 2=A3I5 (smooth 8-level alpha!)"""
+    # Seamless 128x128 Biome Seabeds (full 256 colors!)
     if stem.startswith("seabed_") and not stem.startswith("seabed_prop_"):
-        return 64, 64, False, True
-    if stem in ("tex_ocean_deep", "vfx_seabed_caustics"):
-        return 64, 64, False, True
-    if "ship_carrier" in stem: return 96, 22, True, False
-    if "ship_battleship" in stem: return 82, 18, True, False
-    if "ship_destroyer" in stem: return 64, 16, True, False
-    if "ship_submarine" in stem: return 64, 16, True, False
-    if "ship_corvette" in stem: return 44, 15, True, False
-    if "ship_gunboat" in stem: return 24, 14, True, False
-    if stem.startswith("env_cloud_"): return 44, 28, True, False
-    if stem.startswith("env_ice_drift_"): return 20, 16, True, False
-    if stem.startswith("env_"): return 34, 34, True, False
-    if stem in ("obj_island", "obj_island_atoll", "obj_iceberg", "obj_island_volcano", "obj_island_cliff",
-                "obj_radar_rig", "obj_lighthouse_rock", "obj_reef_shoal", "obj_wind_turbine_rig"):
-        return 34, 34, True, False
-    if stem.startswith("seabed_prop_"): return 22, 22, True, False
-    if stem in ("obj_arctic_icebreaker", "obj_cargo_tanker", "obj_sailing_schooner", "obj_tropical_catamaran", "obj_fuel_barge"):
-        return 26, 14, True, False
-    if stem in ("obj_rhib_patrol", "obj_heli_body", "obj_heli_rotor", "obj_satellite", "enemy_satellite"):
-        return 20, 14, True, False
-    if stem in ("vfx_fighter_jet", "enemy_jet"): return 26, 18, True, False
-    if stem.startswith("obj_"): return 18, 18, True, False
-    if "torpedo" in stem: return 16, 6, True, False
-    if "bomb" in stem: return 10, 10, True, False
-    if "missile" in stem or "rocket" in stem: return 16, 8, True, False
-    if stem.startswith("enemy_"): return 18, 18, True, False
-    if stem.startswith("vfx_exp_") or stem == "vfx_explosion": return 26, 26, True, False
-    if stem.startswith("vfx_splash_") or stem == "vfx_water_splash": return 22, 22, True, False
-    if stem.startswith("vfx_fire_"): return 16, 16, True, False
-    if stem.startswith("vfx_missile_launch_"): return 20, 20, True, False
-    if stem.startswith("vfx_missile_flame_") or stem == "vfx_thruster_plume": return 14, 10, True, False
-    if stem.startswith("vfx_missile_smoke_") or stem == "vfx_smoke_plume": return 14, 14, True, False
-    if stem.startswith("vfx_miss_"): return 18, 18, True, False
-    if stem.startswith("vfx_snowflake_"): return 8, 8, True, False
-    if stem == "vfx_lightning_bolt": return 22, 44, True, False
-    if stem == "vfx_rain_streak": return 6, 16, True, False
-    if stem in ("vfx_mist_bank", "vfx_ship_wake", "vfx_sinking_foam", "vfx_oil_slick", "vfx_sonar_wave", "vfx_shockwave_ring"):
-        return 28, 28, True, False
-    if stem.startswith("vfx_"): return 18, 18, True, False
-    if stem.startswith("anim_dolphin_"): return 20, 14, True, False
-    if stem.startswith("anim_") or stem.startswith("bird_"): return 14, 12, True, False
-    if stem.startswith("fish_"): return 10, 8, True, False
-    if "whale" in stem and "shark" not in stem: return 26, 16, True, False
-    if "whaleshark" in stem or "orca" in stem or "oarfish" in stem: return 24, 14, True, False
-    if "school" in stem or "tropical_fish" in stem: return 22, 16, True, False
-    if stem in ("wildlife_crab", "wildlife_lobster", "wildlife_nautilus"): return 12, 12, True, False
-    return 18, 14, True, False
+        return 128, 128, 0, False, 1.0
+    # Translucent scrolling ocean surface & sunlit seabed caustics
+    if stem == "tex_ocean_deep":
+        return 128, 128, 2, False, 0.45
+    if stem == "vfx_seabed_caustics":
+        return 64, 64, 2, False, 0.65
 
-def convert_image_rgb555(raw_bytes, dst_w, dst_h, crop_bbox, opaque_tile, alpha_thresh=92):
+    # HD Warships (intact, sunk, seabed): 255-color crisp detail!
+    if "ship_carrier" in stem or "ship_battleship" in stem or "ship_destroyer" in stem or "ship_submarine" in stem:
+        if "_sunk" in stem or "_seabed" in stem:
+            return 64, 32, 1, True, 1.0
+        return 128, 32, 1, True, 1.0
+    if "ship_corvette" in stem or "ship_gunboat" in stem:
+        return 64, 32, 1, True, 1.0
+
+    # HD Jumping Dolphins (8 frames at 64x64 with smooth alpha for close-up zoom!)
+    if stem.startswith("anim_dolphin_"):
+        return 64, 64, 2, True, 1.0
+    if stem.startswith("wildlife_dolphin_"):
+        return 64, 32, 2, True, 1.0
+
+    # HD Explosions, Water Splashes, VLS Launch, Shockwave, Oil Slick (for Bullet-Time Slow-Mo!)
+    if stem.startswith("vfx_exp_") or stem == "vfx_explosion":
+        return 64, 64, 2, True, 1.0
+    if stem.startswith("vfx_splash_") or stem == "vfx_water_splash":
+        return 64, 64, 2, True, 1.0
+    if stem.startswith("vfx_missile_launch_"):
+        return 64, 64, 2, True, 1.0
+    if stem in ("vfx_shockwave_ring", "vfx_oil_slick", "vfx_sinking_foam", "vfx_sonar_wave"):
+        return 64, 64, 2, True, 1.0
+    if stem in ("vfx_ship_wake", "vfx_torpedo_wake", "vfx_jet_contrail"):
+        return 64, 32, 2, True, 1.0
+    if stem.startswith("vfx_fire_") or stem.startswith("vfx_missile_smoke_") or stem == "vfx_smoke_plume":
+        return 32, 32, 2, True, 1.0
+    if stem.startswith("vfx_missile_flame_") or stem == "vfx_thruster_plume":
+        return 64, 32, 2, True, 1.0
+    if stem == "vfx_lightning_bolt":
+        return 32, 64, 2, True, 1.0
+    if stem.startswith("vfx_"):
+        return 32, 32, 2, True, 1.0
+
+    # HD Missiles, Rockets, Fighter Jets, Torpedoes, Satellites (for Follow-Cam!)
+    if stem in ("vfx_fighter_jet", "enemy_jet"):
+        return 64, 64, 2, True, 1.0
+    if "missile" in stem or "rocket" in stem:
+        return 64, 32, 2, True, 1.0
+    if "torpedo" in stem:
+        return 32, 16, 2, True, 1.0
+    if "satellite" in stem:
+        return 64, 32, 2, True, 1.0
+    if stem.startswith("proj_") or stem.startswith("enemy_"):
+        return 32, 32, 2, True, 1.0
+
+    # Landmarks, Islands, Clouds, Vessels
+    if stem.startswith("env_cloud_"):
+        return 64, 32, 2, True, 0.65
+    if stem.startswith("env_") or stem in (
+        "obj_island", "obj_island_atoll", "obj_iceberg", "obj_island_volcano",
+        "obj_island_cliff", "obj_radar_rig", "obj_lighthouse_rock", "obj_reef_shoal",
+        "obj_wind_turbine_rig"
+    ):
+        return 64, 64, 2, True, 1.0
+    if stem in ("obj_arctic_icebreaker", "obj_cargo_tanker", "obj_sailing_schooner",
+                "obj_tropical_catamaran", "obj_fuel_barge", "obj_rhib_patrol"):
+        return 64, 32, 1, True, 1.0
+    if stem.startswith("obj_") or stem.startswith("seabed_prop_"):
+        return 32, 32, 2, True, 1.0
+
+    # Birds (Seagulls, Parrots, Toucans, Albatross)
+    if stem.startswith("anim_") or stem.startswith("bird_"):
+        return 32, 32, 2, True, 1.0
+
+    # Multi-Angle Fish
+    if stem.startswith("fish_"):
+        return 32, 16, 2, True, 1.0
+
+    # Marine Wildlife (Whales, Sharks, Orcas, Mantas, Turtles, Seals, etc.)
+    if stem in ("wildlife_crab", "wildlife_lobster", "wildlife_nautilus"):
+        return 32, 32, 2, True, 1.0
+    if stem.startswith("wildlife_"):
+        return 64, 32, 2, True, 1.0
+
+    return 32, 32, 2, True, 1.0
+
+def quantize_palette(rgb_im, num_colors):
+    q = rgb_im.quantize(colors=num_colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+    pal_raw = q.getpalette() or []
+    pal_u16 = []
+    for i in range(num_colors):
+        r = pal_raw[i * 3] if (i * 3 + 2) < len(pal_raw) else 0
+        g = pal_raw[i * 3 + 1] if (i * 3 + 2) < len(pal_raw) else 0
+        b = pal_raw[i * 3 + 2] if (i * 3 + 2) < len(pal_raw) else 0
+        pal_u16.append(rgb8_to_nds15(r, g, b))
+    return list(q.getdata()), pal_u16
+
+def convert_3d_tex(raw_bytes, dst_w, dst_h, fmt, crop_bbox, alpha_scale):
     im = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
-    if crop_bbox and not opaque_tile:
-        bbox = im.getbbox()
-        if bbox:
-            im = im.crop(bbox)
+    if crop_bbox:
+        bb = im.getbbox()
+        if bb:
+            im = im.crop(bb)
+    orig_w, orig_h = max(1, im.width), max(1, im.height)
+    aspect_x16 = max(4, min(255, int(round((orig_w / float(orig_h)) * 16.0))))
     im = im.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
-    px = list(im.getdata())
-    buf = bytearray(dst_w * dst_h * 2)
-    off = 0
-    for (r, g, b, a) in px:
-        v = 0 if (not opaque_tile and a < alpha_thresh) else rgb8_to_nds15(r, g, b)
-        buf[off] = v & 0xFF
-        buf[off + 1] = (v >> 8) & 0xFF
-        off += 2
-    return bytes(buf)
+
+    rgba = list(im.getdata())
+    rgb_im = im.convert("RGB")
+
+    if fmt == 0:
+        # GL_RGB256 opaque (256 colors)
+        idxs, pal = quantize_palette(rgb_im, 256)
+        tex_bytes = bytes(idxs)
+        pal_bytes = struct.pack(f"<{len(pal)}H", *pal)
+        return tex_bytes, pal_bytes, aspect_x16
+
+    if fmt == 1:
+        # GL_RGB256 color0-transparent (index 0 = transparent, 1..255 = colors)
+        idxs, pal255 = quantize_palette(rgb_im, 255)
+        pal = [0] + pal255
+        out = bytearray(dst_w * dst_h)
+        for i, (r, g, b, a) in enumerate(rgba):
+            out[i] = 0 if a < 72 else (idxs[i] + 1)
+        pal_bytes = struct.pack(f"<{len(pal)}H", *pal)
+        return bytes(out), pal_bytes, aspect_x16
+
+    # fmt == 2: GL_RGB32_A3 (A3I5: bits 0..4 = palette[0..31], bits 5..7 = alpha[0..7])
+    # Special handling for luminance-based caustics/ocean so brightness becomes alpha smoothly
+    idxs, pal32 = quantize_palette(rgb_im, 32)
+    out = bytearray(dst_w * dst_h)
+    for i, (r, g, b, a) in enumerate(rgba):
+        if alpha_scale < 0.99 and a >= 250:
+            # Opaque texture (ocean surface or caustics lightmap): derive smooth translucency
+            lum = (r * 3 + g * 5 + b * 2) / 2550.0
+            eff_a = alpha_scale if alpha_scale < 0.55 else (lum * alpha_scale)
+            a3 = max(0, min(7, int(round(eff_a * 7.0))))
+        else:
+            a3 = (int(a * alpha_scale) * 7 + 127) // 255
+            if a3 < 0: a3 = 0
+            elif a3 > 7: a3 = 7
+        out[i] = ((a3 & 7) << 5) | (idxs[i] & 31)
+    pal_bytes = struct.pack(f"<{len(pal32)}H", *pal32)
+    return bytes(out), pal_bytes, aspect_x16
 
 def decode_wav_pcm8(raw_bytes, target_hz, max_sec):
     try:
@@ -249,37 +338,40 @@ def main():
             au_map[stem] = p
 
     if not hd_map or not au_map:
-        print(f"[pack_assets] FATAL: Found {len(hd_map)} images and {len(au_map)} audio files. Upload מודלים ושמע.zip to the repo!")
+        print(f"[pack_assets] FATAL: Found {len(hd_map)} images and {len(au_map)} audio files.")
         src.close()
         sys.exit(1)
 
     gfx_stems = sorted(hd_map.keys())
     sfx_stems = sorted(au_map.keys())
 
-    gfx_entries = []
-    gfx_blobs = []
-    cur_off = 8 + len(gfx_stems) * 12
-    gfx_ok = 0
+    # 1. Pack ALL 444 HD 3D textures into nitrofiles/gfx3d.pak
+    entries = []
+    blobs = []
+    cur_off = 8 + len(gfx_stems) * 16
     for stem in gfx_stems:
-        w, h, crop, opaque = target_spec_for_gfx(stem)
+        w, h, fmt, crop, a_sc = spec_for_3d_tex(stem)
         raw = src.read(hd_map[stem])
-        blob = convert_image_rgb555(raw, w, h, crop, opaque)
-        flags = 1 if opaque else 0
-        gfx_entries.append((cur_off, w, h, flags))
-        gfx_blobs.append(blob)
-        cur_off += len(blob)
-        gfx_ok += 1
+        tex_b, pal_b, asp16 = convert_3d_tex(raw, w, h, fmt, crop, a_sc)
+        tex_off = cur_off
+        cur_off += len(tex_b)
+        pal_off = cur_off
+        cur_off += len(pal_b)
+        entries.append((tex_off, pal_off, w, h, fmt, SIZE_ENUM[w], SIZE_ENUM[h], asp16))
+        blobs.append(tex_b)
+        blobs.append(pal_b)
 
     with open(OUT_GFX, "wb") as fg:
-        fg.write(struct.pack("<4sI", b"NGFX", len(gfx_entries)))
-        for (off, w, h, flags) in gfx_entries:
-            fg.write(struct.pack("<IHHHH", off, w, h, flags, 0))
-        for blob in gfx_blobs:
-            fg.write(blob)
+        fg.write(struct.pack("<4sI", b"N3DT", len(entries)))
+        for e in entries:
+            fg.write(struct.pack("<IIHHBBBB", *e))
+        for b in blobs:
+            fg.write(b)
 
+    # 2. Pack ALL 133 audio clips into nitrofiles/sfx.pak
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
-        print("[pack_assets] WARNING: ffmpeg not found; MP3 radio voices will be skipped unless ffmpeg is installed.")
+        print("[pack_assets] WARNING: ffmpeg not found; MP3 radio voices skipped.")
     sfx_entries = []
     sfx_blobs = []
     cur_off = 8 + len(sfx_stems) * 12
@@ -310,6 +402,7 @@ def main():
         for blob in sfx_blobs:
             fs.write(blob)
 
+    # 3. Generate source/asset_ids.h
     with open(OUT_H, "w", encoding="utf-8") as fh:
         fh.write("#pragma once\n#include <stdint.h>\n\n")
         fh.write("enum GfxId : int16_t {\n")
@@ -318,7 +411,6 @@ def main():
             fh.write(f"    GFX_{sanitize_id(stem)} = {idx},\n")
         fh.write(f"    GFX_COUNT = {len(gfx_stems)}\n")
         fh.write("};\n\n")
-
         fh.write("enum SfxId : int16_t {\n")
         fh.write("    SFX_NONE = -1,\n")
         for idx, stem in enumerate(sfx_stems):
@@ -327,9 +419,9 @@ def main():
         fh.write("};\n")
 
     src.close()
-    gfx_kb = os.path.getsize(OUT_GFX) / 1024.0
-    sfx_kb = os.path.getsize(OUT_SFX) / 1024.0
-    print(f"[pack_assets] Done! GFX: {gfx_ok}/{len(gfx_stems)} ({gfx_kb:.1f} KB) | Audio: {sfx_ok}/{len(sfx_stems)} ({sfx_kb:.1f} KB) | Total NitroFS: {(gfx_kb+sfx_kb)/1024.0:.2f} MB")
+    gfx_mb = os.path.getsize(OUT_GFX) / (1024.0 * 1024.0)
+    sfx_mb = os.path.getsize(OUT_SFX) / (1024.0 * 1024.0)
+    print(f"[pack_assets] Done! 3D GFX: {len(entries)}/{len(gfx_stems)} ({gfx_mb:.2f} MB) | Audio: {sfx_ok}/{len(sfx_stems)} ({sfx_mb:.2f} MB) | Total NitroFS: {gfx_mb+sfx_mb:.2f} MB")
 
 if __name__ == "__main__":
     main()
