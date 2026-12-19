@@ -1,4 +1,4 @@
-name: Build Naval Battleship NDS (HD Assets)
+name: Build Naval Battleship NDS (Full NitroFS HD + Audio)
 
 on:
   push:
@@ -20,10 +20,12 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq python3 python3-pil ffmpeg
 
-      - name: Convert HD Models & Radio Audio to NDS Format
-        run: python3 pack_assets.py
+      - name: Pack ALL 444 HD Models & ALL 133 Audio Clips into NitroFS
+        run: |
+          python3 pack_assets.py
+          ls -lh nitrofiles/
 
-      - name: Build Nintendo DS ROM
+      - name: Build Nintendo DS ROM with NitroFS
         run: |
           make clean
           make
