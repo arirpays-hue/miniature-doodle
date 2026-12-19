@@ -4,7 +4,8 @@ endif
 
 include $(DEVKITARM)/ds_rules
 
-export TOPDIR ?= $(CURDIR)
+export TOPDIR      ?= $(CURDIR)
+export NITRO_FILES := $(TOPDIR)/nitrofiles
 
 TARGET   := NavalBattleshipDS
 BUILD    := build
@@ -18,11 +19,13 @@ CFLAGS   := -O2 -Wall $(ARCH) -D__NDS__ -DARM9 $(EXTRA_INC)
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS  := $(ARCH)
 LDFLAGS  := -specs=ds_arm9.specs $(ARCH) -Wl,-Map,$(TOPDIR)/$(TARGET).map
-LIBS     := -lnds9 $(if $(wildcard $(CALICO)/lib),-lcalico_ds9) -lm
+LIBS     := $(if $(wildcard $(LIBNDS)/lib/libfilesystem.a),-lfilesystem) \
+            $(if $(wildcard $(LIBNDS)/lib/libfat.a),-lfat) \
+            -lnds9 $(if $(wildcard $(CALICO)/lib),-lcalico_ds9) -lm
 
 export OUTPUT   := $(TOPDIR)/$(TARGET)
 export LD       := $(CXX)
-export OFILES   := main.o assets_data.o
+export OFILES   := main.o
 export LIBPATHS := $(EXTRA_LIB)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))
@@ -48,9 +51,5 @@ $(OUTPUT).elf : $(OFILES)
 %.o : %.cpp
 	@echo Compiling $(notdir $<)...
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-%.o : %.c
-	@echo Compiling $(notdir $<)...
-	$(CC) $(CFLAGS) -c $< -o $@
 
 endif
