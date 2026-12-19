@@ -16,7 +16,7 @@ static constexpr int MAX_FEATURES = 8;
 static constexpr int MAX_MISSILES = 12;
 static constexpr int MAX_TORPS = 4;
 static constexpr int MAX_JETS = 2;
-static constexpr int MAX_FX = 32;
+static constexpr int MAX_FX = 48;
 static constexpr int MAX_MARINE = 14;
 static constexpr int MAX_SCHOOLS = 5;
 static constexpr int MAX_FISH_PER_SCHOOL = 5;
@@ -25,10 +25,15 @@ static constexpr int MAX_BIRDS = 4;
 static constexpr int MAX_DOLPHINS = 2;
 static constexpr int MAX_PROPS = 12;
 static constexpr int MAX_DROPS = 32;
+static constexpr int MAX_CLOUDS = 4;
 static constexpr int MAX_THEATERS = 55;
 
+// World-space board spans [-3.0, +3.0] on X and Z (always safely inside DS v16 [-8.0, +7.99]!)
+static constexpr float BOARD_SPAN = 6.0f;
+static constexpr float BOARD_HALF = 3.0f;
+
+// Top Screen (Sub 2D Engine on VRAM_C) framebuffer
 static u16 fbTop[SCR_W * SCR_H];
-static u16 fbBot[SCR_W * SCR_H];
 
 static uint32_t gRng = 0x2468ACE1u;
 static inline uint32_t rnd32() {
@@ -50,49 +55,26 @@ static inline u16 col15(int r, int g, int b) {
 }
 static inline u16 rgb8(int r, int g, int b) { return col15(r >> 3, g >> 3, b >> 3); }
 
-// Precomputed 256-entry sin LUT so ARM9 (no FPU) avoids software sinf/cosf every frame
 static float gSinLut[256];
 static void initTrigLut() {
     for (int i = 0; i < 256; ++i) gSinLut[i] = sinf((float)i * (6.2831853f / 256.0f));
 }
-static inline float fastSin(float rad) {
-    return gSinLut[((int)(rad * 40.743665f)) & 255];
-}
-static inline float fastCos(float rad) {
-    return gSinLut[(((int)(rad * 40.743665f)) + 64) & 255];
-}
+static inline float fastSin(float rad) { return gSinLut[((int)(rad * 40.743665f)) & 255]; }
+static inline float fastCos(float rad) { return gSinLut[(((int)(rad * 40.743665f)) + 64) & 255]; }
+static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
 static inline float wrap01(float v) {
-    if (v >= 1.0f) v -= 1.0f;
-    else if (v < 0.0f) v += 1.0f;
+    v -= floorf(v);
     if (v >= 1.0f || v < 0.0f) v = 0.0f;
     return v;
 }
 
-static inline u16 fastBlend50(u16 a, u16 b) {
-    return (u16)(BIT(15) | (((a & 0x7BDEu) + (b & 0x7BDEu)) >> 1));
-}
-static inline u16 fastBlend25(u16 dst, u16 src) {
-    return fastBlend50(dst, fastBlend50(dst, src));
-}
-static inline u16 fastBlend75(u16 dst, u16 src) {
-    return fastBlend50(src, fastBlend50(dst, src));
-}
-static inline u16 fastBlend12(u16 dst, u16 src) {
-    return fastBlend50(dst, fastBlend25(dst, src));
-}
-static inline u16 fastAddCaustic(u16 a, u16 b) {
-    int r = (a & 31) + ((b & 31) >> 2);
-    int g = ((a >> 5) & 31) + (((b >> 5) & 31) >> 2);
-    int bl = ((a >> 10) & 31) + (((b >> 10) & 31) >> 2);
-    if (r > 31) r = 31;
-    if (g > 31) g = 31;
-    if (bl > 31) bl = 31;
-    return (u16)(BIT(15) | r | (g << 5) | (bl << 10));
-}
+static inline u16 fastBlend50(u16 a, u16 b) { return (u16)(BIT(15) | (((a & 0x7BDEu) + (b & 0x7BDEu)) >> 1)); }
+static inline u16 fastBlend25(u16 dst, u16 src) { return fastBlend50(dst, fastBlend50(dst, src)); }
+static inline u16 fastBlend75(u16 dst, u16 src) { return fastBlend50(src, fastBlend50(dst, src)); }
 static inline u16 blend15(u16 dst, u16 src, int a) {
     if (a <= 0) return dst;
     if (a >= 28) return src;
-    if (a <= 5) return fastBlend12(dst, src);
     if (a <= 11) return fastBlend25(dst, src);
     if (a <= 19) return fastBlend50(dst, src);
     return fastBlend75(dst, src);
@@ -128,26 +110,9 @@ static void fillRectA(u16* fb, int x, int y, int w, int h, u16 c, int a) {
     if (y + h > SCR_H) h = SCR_H - y;
     if (w <= 0 || h <= 0 || a <= 0) return;
     if (a >= 28) { fillRect(fb, x, y, w, h, c); return; }
-    if (a <= 5) {
-        for (int j = y; j < y + h; ++j) {
-            u16* row = fb + j * SCR_W + x;
-            for (int i = 0; i < w; ++i) row[i] = fastBlend12(row[i], c);
-        }
-    } else if (a <= 11) {
-        for (int j = y; j < y + h; ++j) {
-            u16* row = fb + j * SCR_W + x;
-            for (int i = 0; i < w; ++i) row[i] = fastBlend25(row[i], c);
-        }
-    } else if (a <= 19) {
-        for (int j = y; j < y + h; ++j) {
-            u16* row = fb + j * SCR_W + x;
-            for (int i = 0; i < w; ++i) row[i] = fastBlend50(row[i], c);
-        }
-    } else {
-        for (int j = y; j < y + h; ++j) {
-            u16* row = fb + j * SCR_W + x;
-            for (int i = 0; i < w; ++i) row[i] = fastBlend75(row[i], c);
-        }
+    for (int j = y; j < y + h; ++j) {
+        u16* row = fb + j * SCR_W + x;
+        for (int i = 0; i < w; ++i) row[i] = blend15(row[i], c, a);
     }
 }
 static void drawRect(u16* fb, int x, int y, int w, int h, u16 c) {
@@ -204,16 +169,17 @@ static const Glyph FONT_TABLE[] = {
     {'%',0x52A5},{'/',0x12A4},{'.',0x0002},{',',0x0014},{'(',0x2491},
     {')',0x4492},{'#',0x5F5F},{'?',0x7382},{'*',0x0550},{' ',0x0000}
 };
-static uint16_t lookupGlyph(char c) {
+static constexpr int FONT_COUNT = (int)(sizeof(FONT_TABLE) / sizeof(FONT_TABLE[0]));
+static int glyphIndexOf(char c) {
     if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-    for (unsigned i = 0; i < sizeof(FONT_TABLE) / sizeof(FONT_TABLE[0]); ++i)
-        if (FONT_TABLE[i].ch == c) return FONT_TABLE[i].bits;
-    return 0;
+    for (int i = 0; i < FONT_COUNT; ++i)
+        if (FONT_TABLE[i].ch == c) return i;
+    return FONT_COUNT - 1;
 }
 static void drawText(u16* fb, int x, int y, const char* s, u16 c, int scale = 1) {
     int cx = x;
     while (*s) {
-        uint16_t b = lookupGlyph(*s++);
+        uint16_t b = FONT_TABLE[glyphIndexOf(*s++)].bits;
         for (int r = 0; r < 5; ++r) {
             for (int col = 0; col < 3; ++col) {
                 if (b & (1u << (14 - (r * 3 + col)))) {
@@ -227,13 +193,22 @@ static void drawText(u16* fb, int x, int y, const char* s, u16 c, int scale = 1)
 }
 
 // =========================================================================
-// NITROFS FULL-CATALOG ASSET PACK LOADER (ALL 444 GFX + ALL 133 SFX/RADIO!)
+// HARDWARE 3D NITROFS TEXTURE STREAMER (nitro:/gfx3d.pak -> 384KB VRAM!)
 // =========================================================================
-struct GfxPakEntry { uint32_t offset; uint16_t w; uint16_t h; uint16_t flags; uint16_t pad; };
+struct Gfx3DEntry {
+    uint32_t texOff;
+    uint32_t palOff;
+    uint16_t w;
+    uint16_t h;
+    uint8_t  fmt;      // 0=RGB256 opaque, 1=RGB256 color0-trans, 2=GL_RGB32_A3 (smooth alpha!)
+    uint8_t  szX;      // TEXTURE_SIZE_* enum (0..5)
+    uint8_t  szY;      // TEXTURE_SIZE_* enum (0..5)
+    uint8_t  aspect16; // original (w/h)*16
+};
 struct SfxPakEntry { uint32_t offset; uint32_t len; uint16_t rate; uint16_t flags; };
 
-static uint8_t* gGfxRaw = nullptr;
-static const GfxPakEntry* gGfxTable = nullptr;
+static FILE* gGfxFile = nullptr;
+static Gfx3DEntry gGfxTable[GFX_COUNT + 8];
 static uint32_t gGfxCount = 0;
 
 static FILE* gSfxFile = nullptr;
@@ -241,27 +216,30 @@ static SfxPakEntry gSfxTable[SFX_COUNT + 8];
 static uint32_t gSfxCount = 0;
 static bool gNitroOk = false;
 
+static int gTexHandle[GFX_COUNT + 8];
+static uint32_t gUsedTexBytes = 0;
+static uint32_t gUsedPalBytes = 0;
+static int gFontTexId = -1;
+
+// Tiny 16KB aligned staging buffers so gfx3d.pak streams directly into DS VRAM (zero Main RAM bloat!)
+alignas(4) static uint8_t gTexStage[16384];
+alignas(4) static u16     gPalStage[256];
+
 static bool initNitroPacks() {
+    for (int i = 0; i < GFX_COUNT + 8; ++i) gTexHandle[i] = -1;
     if (!nitroFSInit(NULL)) return false;
 
-    FILE* fg = std::fopen("nitro:/gfx.pak", "rb");
-    if (fg) {
-        std::fseek(fg, 0, SEEK_END);
-        long sz = std::ftell(fg);
-        std::fseek(fg, 0, SEEK_SET);
-        if (sz > 16 && sz < 1400000) {
-            gGfxRaw = (uint8_t*)std::malloc((size_t)sz);
-            if (gGfxRaw) {
-                if ((long)std::fread(gGfxRaw, 1, (size_t)sz, fg) == sz &&
-                    std::memcmp(gGfxRaw, "NGFX", 4) == 0) {
-                    std::memcpy(&gGfxCount, gGfxRaw + 4, 4);
-                    gGfxTable = (const GfxPakEntry*)(gGfxRaw + 8);
-                } else {
-                    std::free(gGfxRaw); gGfxRaw = nullptr; gGfxCount = 0;
-                }
+    gGfxFile = std::fopen("nitro:/gfx3d.pak", "rb");
+    if (gGfxFile) {
+        char magic[4]; uint32_t cnt = 0;
+        if (std::fread(magic, 1, 4, gGfxFile) == 4 &&
+            std::memcmp(magic, "N3DT", 4) == 0 &&
+            std::fread(&cnt, 1, 4, gGfxFile) == 4) {
+            if (cnt > GFX_COUNT) cnt = GFX_COUNT;
+            if (std::fread(gGfxTable, sizeof(Gfx3DEntry), cnt, gGfxFile) == cnt) {
+                gGfxCount = cnt;
             }
         }
-        std::fclose(fg);
     }
 
     gSfxFile = std::fopen("nitro:/sfx.pak", "rb");
@@ -280,7 +258,85 @@ static bool initNitroPacks() {
     return gNitroOk;
 }
 
-// =========================================================================
+static void uploadFontAtlas3D() {
+    std::memset(gTexStage, 0, 64 * 64);
+    std::memset(gPalStage, 0, 32 * 2);
+    gPalStage[0] = 0;
+    gPalStage[1] = rgb8(255, 255, 255);
+    for (int gi = 0; gi < FONT_COUNT && gi < 64; ++gi) {
+        int gx = (gi & 7) * 8;
+        int gy = (gi >> 3) * 8;
+        uint16_t bits = FONT_TABLE[gi].bits;
+        for (int r = 0; r < 5; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                if (bits & (1u << (14 - (r * 3 + c)))) {
+                    gTexStage[(gy + 1 + r) * 64 + (gx + 2 + c)] = 0xE1u;
+                }
+            }
+        }
+    }
+    DC_FlushRange(gTexStage, 4096);
+    DC_FlushRange(gPalStage, 64);
+    int tid = -1;
+    glGenTextures(1, &tid);
+    if (tid >= 0) {
+        glBindTexture(0, tid);
+        glTexImage2D(0, 0, GL_RGB32_A3, TEXTURE_SIZE_64, TEXTURE_SIZE_64, 0, TEXGEN_TEXCOORD, gTexStage);
+        glColorTableEXT(0, 0, 32, 0, 0, gPalStage);
+        gFontTexId = tid;
+        gUsedTexBytes += 4096;
+        gUsedPalBytes += 64;
+    }
+}
+
+static void resetStageVRAM() {
+    glResetTextures();
+    for (int i = 0; i < GFX_COUNT + 8; ++i) gTexHandle[i] = -1;
+    gUsedTexBytes = 0;
+    gUsedPalBytes = 0;
+    gFontTexId = -1;
+    uploadFontAtlas3D();
+}
+
+static int ensureTex3D(GfxId id, bool repeatWrap = false) {
+    if (id < 0 || (uint32_t)id >= gGfxCount || !gGfxFile) return -1;
+    if (gTexHandle[id] >= 0) return gTexHandle[id];
+
+    const Gfx3DEntry& e = gGfxTable[id];
+    uint32_t texSz = (uint32_t)e.w * (uint32_t)e.h;
+    uint32_t palCols = (e.fmt == 2) ? 32u : 256u;
+    uint32_t palSz = palCols * 2u;
+    if (texSz == 0 || texSz > sizeof(gTexStage)) return -1;
+    if (gUsedTexBytes + texSz > 380u * 1024u) return -1;
+    if (gUsedPalBytes + palSz > 62u * 1024u) return -1;
+
+    std::fseek(gGfxFile, (long)e.texOff, SEEK_SET);
+    if (std::fread(gTexStage, 1, texSz, gGfxFile) != texSz) return -1;
+    std::fseek(gGfxFile, (long)e.palOff, SEEK_SET);
+    if (std::fread(gPalStage, 1, palSz, gGfxFile) != palSz) return -1;
+
+    DC_FlushRange(gTexStage, texSz);
+    DC_FlushRange(gPalStage, palSz);
+
+    int tid = -1;
+    glGenTextures(1, &tid);
+    if (tid < 0) return -1;
+
+    GL_TEXTURE_TYPE_ENUM glFmt = (e.fmt == 2) ? GL_RGB32_A3 : GL_RGB256;
+    int params = TEXGEN_TEXCOORD;
+    if (repeatWrap) params |= GL_TEXTURE_WRAP_S | GL_TEXTURE_WRAP_T;
+    if (e.fmt == 1) params |= GL_TEXTURE_COLOR0_TRANSPARENT;
+
+    glBindTexture(0, tid);
+    if (!glTexImage2D(0, 0, glFmt, e.szX, e.szY, 0, params, gTexStage)) return -1;
+    glColorTableEXT(0, 0, (u16)palCols, 0, 0, gPalStage);
+
+    gTexHandle[id] = tid;
+    gUsedTexBytes += texSz;
+    gUsedPalBytes += palSz;
+    return tid;
+}
+
 // AUTOMATIC SAVE SYSTEM (FAT / SD CARD VIA BLOCKSDS libnds fat.h)
 // Saves current stage, max stage reached, all-time best score & audio pref.
 // =========================================================================
@@ -386,81 +442,7 @@ static void resetProgress(bool audioOn) {
     saveProgress(1, 0, audioOn);
 }
 
-static inline const u16* getGfxPixels(GfxId id, int& w, int& h) {
-    if (!gGfxRaw || id < 0 || (uint32_t)id >= gGfxCount) return nullptr;
-    const GfxPakEntry& e = gGfxTable[id];
-    w = e.w; h = e.h;
-    return (const u16*)(gGfxRaw + e.offset);
-}
 
-// Zero-division 16.16 fixed-point blitter with specialized fast alpha inner loops (15-25x faster on ARM9!)
-template <int MODE>
-static inline void writeBlitPx(u16& dst, u16 px) {
-    if (MODE == 0) dst = px;
-    else if (MODE == 1) dst = fastBlend75(dst, px);
-    else if (MODE == 2) dst = fastBlend50(dst, px);
-    else dst = fastBlend25(dst, px);
-}
-
-template <int MODE>
-static void blitGfxCore(u16* fb, const u16* pxData, int sw, int sh,
-                        int dstX, int dstY, int dstW, int dstH,
-                        bool rot90, bool flipX, int x0, int y0, int x1, int y1) {
-    if (!rot90) {
-        const uint32_t du = ((uint32_t)sw << 16) / (uint32_t)dstW;
-        const uint32_t dv = ((uint32_t)sh << 16) / (uint32_t)dstH;
-        const int startDx = x0 - dstX;
-        const uint32_t uStart = flipX ? ((uint32_t)(dstW - 1 - startDx) * du) : ((uint32_t)startDx * du);
-        const int32_t uStep = flipX ? -(int32_t)du : (int32_t)du;
-        uint32_t v = (uint32_t)(y0 - dstY) * dv;
-        for (int y = y0; y < y1; ++y, v += dv) {
-            const u16* srcRow = pxData + (v >> 16) * (uint32_t)sw;
-            u16* outRow = fb + y * SCR_W;
-            uint32_t u = uStart;
-            for (int x = x0; x < x1; ++x, u = (uint32_t)((int32_t)u + uStep)) {
-                u16 px = srcRow[u >> 16];
-                if (px) writeBlitPx<MODE>(outRow[x], px);
-            }
-        }
-    } else {
-        const uint32_t du = ((uint32_t)sw << 16) / (uint32_t)dstH;
-        const uint32_t dv = ((uint32_t)sh << 16) / (uint32_t)dstW;
-        const int startDx = x0 - dstX;
-        const uint32_t vStart = flipX ? ((uint32_t)(dstW - 1 - startDx) * dv) : ((uint32_t)startDx * dv);
-        const int32_t vStep = flipX ? -(int32_t)dv : (int32_t)dv;
-        uint32_t u = (uint32_t)(y0 - dstY) * du;
-        for (int y = y0; y < y1; ++y, u += du) {
-            const u16* srcCol = pxData + (u >> 16);
-            u16* outRow = fb + y * SCR_W;
-            uint32_t v = vStart;
-            for (int x = x0; x < x1; ++x, v = (uint32_t)((int32_t)v + vStep)) {
-                u16 px = srcCol[(v >> 16) * (uint32_t)sw];
-                if (px) writeBlitPx<MODE>(outRow[x], px);
-            }
-        }
-    }
-}
-
-static void blitGfx(u16* fb, GfxId id, int dstX, int dstY, int dstW, int dstH,
-                    bool rot90 = false, bool flipX = false, int alpha = 31,
-                    int clipX0 = 0, int clipY0 = 0, int clipX1 = SCR_W, int clipY1 = SCR_H) {
-    int sw = 0, sh = 0;
-    const u16* pxData = getGfxPixels(id, sw, sh);
-    if (!pxData || sw <= 0 || sh <= 0 || dstW <= 0 || dstH <= 0 || alpha <= 0) return;
-
-    int x0 = (dstX < clipX0) ? clipX0 : dstX;
-    int y0 = (dstY < clipY0) ? clipY0 : dstY;
-    int x1 = (dstX + dstW > clipX1) ? clipX1 : (dstX + dstW);
-    int y1 = (dstY + dstH > clipY1) ? clipY1 : (dstY + dstH);
-    if (x0 >= x1 || y0 >= y1) return;
-
-    if (alpha >= 28)      blitGfxCore<0>(fb, pxData, sw, sh, dstX, dstY, dstW, dstH, rot90, flipX, x0, y0, x1, y1);
-    else if (alpha >= 20) blitGfxCore<1>(fb, pxData, sw, sh, dstX, dstY, dstW, dstH, rot90, flipX, x0, y0, x1, y1);
-    else if (alpha >= 11) blitGfxCore<2>(fb, pxData, sw, sh, dstX, dstY, dstW, dstH, rot90, flipX, x0, y0, x1, y1);
-    else                  blitGfxCore<3>(fb, pxData, sw, sh, dstX, dstY, dstW, dstH, rot90, flipX, x0, y0, x1, y1);
-}
-
-// =========================================================================
 // FULL-CATALOG STREAMING AUDIO ENGINE (ALL 7 AMBIENCE + 51 SFX + 76 RADIO!)
 // =========================================================================
 static int8_t gAmbOceanBuf[72000];
@@ -646,6 +628,7 @@ static void updateAudioAmbience(SfxId desiredWeather) {
         }
     }
 }
+
 
 enum ShipClass { SH_CARRIER = 0, SH_BATTLESHIP, SH_DESTROYER, SH_SUBMARINE, SH_CORVETTE, SH_GUNBOAT };
 enum WeaponType { W_CANNON = 0, W_SONAR, W_TORPEDO, W_SALVO, W_JETS, W_SAT };
@@ -861,22 +844,100 @@ static GfxId fishGfxFor(int schoolKind, int pose) {
     return FTBL[k][p];
 }
 
+
+
+// =========================================================================
+// CINEMATIC 3D CAMERA + BULLET-TIME SLOW-MO + ZOOM/PAN ENGINE
+// =========================================================================
+enum CamMode { CAM_TACTICAL = 0, CAM_MISSILE_FOLLOW, CAM_IMPACT_SLOWMO, CAM_RETURN };
+
+struct Camera3D {
+    CamMode mode = CAM_TACTICAL;
+    bool mode25D = true;       // Default rich 2.5D perspective (toggleable to TOP)
+    bool followEnabled = true; // Cinematic missile follow-cam ON by default
+
+    float zoom = 1.0f;         // Current smooth zoom [1.0 .. 2.8]
+    float targetZoom = 1.0f;
+    float panX = 0.0f;
+    float panZ = 0.0f;
+
+    float eyeX = 0.0f, eyeY = 8.0f, eyeZ = 5.4f;
+    float tgtX = 0.0f, tgtY = 0.0f, tgtZ = 0.35f;
+
+    int   trackMissileIdx = -1;
+    float impactX = 0.0f, impactZ = 0.0f;
+    float impactTimer = 0.0f;
+    float impactDur = 1.0f;
+    float returnTimer = 0.0f;
+    float timeScale = 1.0f;    // Drops to 0.22f during bullet-time impact slow-mo!
+    float letterbox = 0.0f;
+
+    void computeTacticalPose(float& outEx, float& outEy, float& outEz,
+                             float& outTx, float& outTy, float& outTz) const {
+        float maxPan = (zoom > 1.02f) ? (BOARD_HALF * (1.0f - 1.0f / zoom) + 0.55f) : 0.0f;
+        float px = clampf(panX, -maxPan, maxPan);
+        float pz = clampf(panZ, -maxPan, maxPan);
+        outTx = px;
+        outTy = 0.0f;
+        outTz = pz + 0.34f / zoom;
+        if (mode25D) {
+            float dist = 9.8f / zoom;
+            outEx = outTx;
+            outEy = dist * 0.79f;
+            outEz = outTz + dist * 0.61f;
+        } else {
+            float dist = 9.4f / zoom;
+            outEx = outTx;
+            outEy = dist * 0.985f;
+            outEz = outTz + dist * 0.14f;
+        }
+    }
+
+    void snapToTactical() {
+        mode = CAM_TACTICAL;
+        trackMissileIdx = -1;
+        impactTimer = 0.0f;
+        returnTimer = 0.0f;
+        timeScale = 1.0f;
+        letterbox = 0.0f;
+        computeTacticalPose(eyeX, eyeY, eyeZ, tgtX, tgtY, tgtZ);
+    }
+
+    void adjustZoom(float delta) {
+        targetZoom = clampf(targetZoom + delta, 1.0f, 2.8f);
+        if (targetZoom <= 1.05f) { panX *= 0.65f; panZ *= 0.65f; }
+    }
+
+    void cancelCinematic() {
+        if (mode != CAM_TACTICAL) {
+            mode = CAM_RETURN;
+            trackMissileIdx = -1;
+            impactTimer = 0.0f;
+            returnTimer = 0.25f;
+            timeScale = 1.0f;
+        }
+    }
+};
+
+static Camera3D gCam;
+
 struct Ship { int id; ShipClass cls; const char* name; int len; int c0, r0; bool horiz; float sinkAnim; };
 struct SeaFeature { int c, r; int kind; bool triggered; bool revealed; int turnsLeft; };
-struct Missile { bool active, enemy, salvo; float sx, sy, tx, ty; int tc, tr; float prog, dur; };
+struct Missile { bool active, enemy, salvo; float sx, sy, tx, ty; int tc, tr; float prog, dur, smokeAcc; };
 struct Torpedo { bool active, enemy; int col; float gy; int stopRow; bool hitTarget; };
 struct JetFlight { bool active, enemy; int row; int pendingCols[4]; int pendingCount; float prog; };
 struct SatSweep { bool active, enemy, doneReveal; float prog; };
-struct VisualFx { bool active, onPlayer; int kind; float gx, gy, prog, scale; bool enemyTint; };
+struct VisualFx { bool active, onPlayer; int kind; float gx, gy, yH, prog, scale; bool enemyTint; };
 struct SeabedProp { float x, y; int kind; };
 struct MarineCritter { float x, y, ang, spd; int species; float phase; };
 struct FishSchool { float x, y, ang, spd; int kind; float phase; };
 struct SeabedCrab { float x, y, ang, spd; int kind; };
 struct SkyBird { float x, y, ang, spd, wing; int kind; };
-struct Dolphin { float x, y, ang, spd, jumpT, cd; };
+struct Dolphin { float x, y, ang, spd, jumpT, cd; bool breachSplash; };
 struct PatrolVessel { float x, y, ang; int wp, kind; };
 struct Heli { float x, y, ang; int wp; };
 struct WeatherDrop { float x, y, spd; };
+struct SkyCloud { float x, y, spd, sc; int kind; };
 
 struct NavalGame {
     int stage = 1;
@@ -928,6 +989,7 @@ struct NavalGame {
     PatrolVessel vessel;
     Heli heli;
     WeatherDrop drops[MAX_DROPS];
+    SkyCloud clouds[MAX_CLOUDS];
 
     bool hasSonarUnlocked()     const { return stage >= 50; }
     bool hasTorpedoUnlocked()   const { return stage >= 54; }
@@ -950,6 +1012,10 @@ struct NavalGame {
         if (st <= 14) return 8;
         return 9;
     }
+
+    float cellWorld() const { return BOARD_SPAN / (float)gridN; }
+    float gridToWorldX(float gx) const { return -BOARD_HALF + gx * cellWorld(); }
+    float gridToWorldZ(float gy) const { return -BOARD_HALF + gy * cellWorld(); }
 
     void shuffleSessionTheaters() {
         for (int i = 0; i < MAX_THEATERS; ++i) theaterOrder[i] = i;
@@ -1092,26 +1158,26 @@ struct NavalGame {
             props[i] = {0.08f + rndF() * 0.84f, 0.08f + rndF() * 0.84f, k};
         }
 
-        static const int POOLS[17][6] = {
-            {14,15,13,11, 4, 0}, { 6, 6, 4,11, 0, 6}, {16,17,18, 3, 1, 9},
-            { 8, 3, 7,18, 9, 2}, { 4,11,14, 0, 2,11}, {19,17,16,18, 9, 3},
-            {20,21,12,18,10, 5}, {20,12,21, 5, 1, 0}, { 7, 0,21, 2,10, 9},
-            {11, 4, 2, 9, 8, 0}, {19, 3, 9,18, 8, 1}, { 7,21, 8, 0, 1,10},
-            {10, 3,16, 9, 1, 2}, {16,17, 3, 1,19, 9}, { 8, 7, 3, 0,12,18},
-            { 4,11, 0, 2, 7, 8}, {20,12,21, 5,20,12}
+        static const int POOLS[17][4] = {
+            {14,15,13, 4}, { 6, 4,11, 0}, {16, 3, 1, 2},
+            { 8, 3, 7, 2}, { 4,11,14, 0}, {19,17, 3, 9},
+            {20,21,12, 5}, {20,12,21, 5}, { 7, 0, 2,10},
+            {11, 4, 2, 8}, {19, 3, 9, 8}, { 7,21, 8, 1},
+            {10, 3,16, 1}, {16,17, 3, 1}, { 8, 7, 3,12},
+            { 4,11, 0, 2}, {20,12,21, 5}
         };
         for (int i = 0; i < MAX_MARINE; ++i) {
-            int sp = POOLS[(int)reg][i % 6];
-            marine[i] = {0.08f + rndF() * 0.84f, 0.08f + rndF() * 0.84f, rndF() * 6.28f, 0.014f + rndF() * 0.018f, sp, rndF() * 6.28f};
+            int sp = POOLS[(int)reg][i & 3];
+            marine[i] = {0.08f + rndF() * 0.84f, 0.08f + rndF() * 0.84f, rndF() * 6.28f, 0.015f + rndF() * 0.018f, sp, rndF() * 6.28f};
         }
 
         for (int i = 0; i < MAX_SCHOOLS; ++i) {
             int fk = 4;
-            if (reg == REG_TROPICAL || reg == REG_BARRIER_REEF || reg == REG_CARIBBEAN) fk = (i % 4 == 0) ? 5 : ((i % 4 == 1) ? 2 : ((i % 4 == 2) ? 3 : 1));
+            if (reg == REG_TROPICAL || reg == REG_BARRIER_REEF || reg == REG_CARIBBEAN) fk = (i & 1) ? 5 : 2;
             else if (reg == REG_BIOLUM || reg == REG_MARIANA) fk = 6;
-            else if (reg == REG_ARCTIC || reg == REG_ANTARCTIC || reg == REG_FJORD || reg == REG_NORTH_SEA) fk = (i % 2 == 0) ? 7 : 4;
-            else fk = (i % 3 == 0) ? 0 : ((i % 3 == 1) ? 4 : 1);
-            schools[i] = {0.14f + rndF() * 0.72f, 0.14f + rndF() * 0.72f, rndF() * 6.28f, 0.024f + rndF() * 0.010f, fk, rndF() * 6.28f};
+            else if (reg == REG_ARCTIC || reg == REG_ANTARCTIC || reg == REG_FJORD || reg == REG_NORTH_SEA) fk = 4;
+            else fk = (i & 1) ? 0 : 1;
+            schools[i] = {0.14f + rndF() * 0.72f, 0.14f + rndF() * 0.72f, rndF() * 6.28f, 0.025f + rndF() * 0.010f, fk, rndF() * 6.28f};
         }
 
         for (int i = 0; i < MAX_CRABS; ++i) {
@@ -1119,20 +1185,19 @@ struct NavalGame {
             if (reg == REG_ARCTIC || reg == REG_ANTARCTIC) ck = -1;
             else if (reg == REG_BIOLUM || reg == REG_MARIANA || reg == REG_ATLANTIS) ck = 2;
             else if (reg == REG_FJORD || reg == REG_KELP || reg == REG_NORTH_SEA) ck = 1;
-            else ck = i & 1;
+            else ck = 0;
             crabs[i] = {0.14f + rndF() * 0.72f, 0.14f + rndF() * 0.72f, rndF() * 6.28f, 0.009f, ck};
         }
 
+        int bk = 0;
+        if (reg == REG_TROPICAL || reg == REG_MANGROVE || reg == REG_CARIBBEAN || reg == REG_BARRIER_REEF) bk = 1;
+        else if (reg == REG_ANTARCTIC || reg == REG_VOLCANIC || reg == REG_BIOLUM || reg == REG_MARIANA) bk = 3;
         for (int i = 0; i < MAX_BIRDS; ++i) {
-            int bk = 0;
-            if (reg == REG_TROPICAL || reg == REG_MANGROVE || reg == REG_CARIBBEAN || reg == REG_BARRIER_REEF) bk = (i & 1) ? 2 : 1;
-            else if (reg == REG_ANTARCTIC || reg == REG_VOLCANIC || reg == REG_BIOLUM || reg == REG_MARIANA) bk = 3;
-            else if (reg == REG_ARCTIC || reg == REG_FJORD || reg == REG_ATLANTIC || reg == REG_NORTH_SEA) bk = (i & 1) ? 0 : 3;
             birds[i] = {rndF(), rndF(), rndF() * 6.28f, 0.044f + rndF() * 0.020f, rndF() * 6.28f, bk};
         }
 
         for (int i = 0; i < MAX_DOLPHINS; ++i) {
-            dolphins[i] = {0.20f + i * 0.45f, 0.25f + i * 0.45f, rndF() * 6.28f, 0.036f, -1.0f, 2.5f + i * 3.5f};
+            dolphins[i] = {0.22f + i * 0.45f, 0.28f + i * 0.42f, rndF() * 6.28f, 0.038f, -1.0f, 1.4f + i * 2.4f, false};
         }
 
         int vk = 0;
@@ -1142,6 +1207,86 @@ struct NavalGame {
         else if (reg == REG_NORTH_SEA || reg == REG_ATLANTIC || reg == REG_FJORD) vk = 3;
         vessel = {0.15f, 0.88f, 0.0f, 0, vk};
         heli = {0.82f, 0.18f, 2.2f, 0};
+
+        for (int i = 0; i < MAX_CLOUDS; ++i) {
+            clouds[i] = {rndF(), 0.10f + i * 0.24f, 0.014f + rndF() * 0.012f, 1.3f + rndF() * 0.7f, i & 1};
+        }
+    }
+
+    void preloadStageVRAM() {
+        resetStageVRAM();
+        if (!gNitroOk || gGfxCount == 0) return;
+
+        const TheaterDef& th = curTheater();
+        ensureTex3D(seabedForRegion(th.region), true);
+        ensureTex3D(GFX_TEX_OCEAN_DEEP, true);
+        ensureTex3D(GFX_VFX_SEABED_CAUSTICS, true);
+
+        for (int i = 0; i < playerShipCount; ++i) {
+            ensureTex3D(shipGfxFor(playerShips[i].cls, false, 0));
+            ensureTex3D(shipGfxFor(playerShips[i].cls, false, 1));
+        }
+        for (int i = 0; i < enemyShipCount; ++i) {
+            ensureTex3D(shipGfxFor(enemyShips[i].cls, true, 0));
+            ensureTex3D(shipGfxFor(enemyShips[i].cls, true, 1));
+        }
+
+        static const GfxId CORE_VFX[] = {
+            GFX_PROJ_CRUISE_MISSILE_0, GFX_PROJ_CRUISE_MISSILE_1,
+            GFX_PROJ_CRUISE_MISSILE_DIVE_0, GFX_PROJ_CRUISE_MISSILE_DIVE_2,
+            GFX_PROJ_SALVO_ROCKET_0, GFX_PROJ_SALVO_ROCKET_DIVE_0,
+            GFX_ENEMY_CRUISE_MISSILE_0, GFX_ENEMY_CRUISE_MISSILE_DIVE_0,
+            GFX_VFX_MISSILE_FLAME_0, GFX_VFX_MISSILE_FLAME_2,
+            GFX_VFX_MISSILE_LAUNCH_0, GFX_VFX_MISSILE_LAUNCH_1, GFX_VFX_MISSILE_LAUNCH_2, GFX_VFX_MISSILE_LAUNCH_3,
+            GFX_VFX_MISSILE_SMOKE_0, GFX_VFX_MISSILE_SMOKE_1,
+            GFX_VFX_EXP_0, GFX_VFX_EXP_1, GFX_VFX_EXP_2, GFX_VFX_EXP_3,
+            GFX_VFX_EXP_4, GFX_VFX_EXP_5, GFX_VFX_EXP_6, GFX_VFX_EXP_7,
+            GFX_VFX_SPLASH_0, GFX_VFX_SPLASH_2, GFX_VFX_SPLASH_4, GFX_VFX_SPLASH_6,
+            GFX_VFX_FIRE_0, GFX_VFX_FIRE_2, GFX_VFX_FIRE_4, GFX_VFX_FIRE_6,
+            GFX_VFX_SHOCKWAVE_RING, GFX_VFX_OIL_SLICK, GFX_VFX_SHIP_WAKE,
+            GFX_VFX_MISS_RING, GFX_VFX_BUBBLE_CLUSTER, GFX_OBJ_LIFEBOAT,
+            GFX_ENV_CLOUD_0, GFX_ENV_CLOUD_1, GFX_OBJ_HELI_BODY, GFX_OBJ_HELI_ROTOR,
+            GFX_VFX_SNOWFLAKE_0, GFX_VFX_LIGHTNING_BOLT
+        };
+        for (unsigned i = 0; i < sizeof(CORE_VFX) / sizeof(CORE_VFX[0]); ++i) ensureTex3D(CORE_VFX[i]);
+
+        if (stage >= 30) ensureTex3D(GFX_OBJ_SEA_MINE);
+        if (stage >= 55) ensureTex3D(GFX_OBJ_SUPPLY_CRATE);
+        if (hasSonarUnlocked()) { ensureTex3D(GFX_OBJ_SONAR_BUOY); ensureTex3D(GFX_ENEMY_SONAR_BUOY); }
+        if (hasTorpedoUnlocked()) { ensureTex3D(GFX_PROJ_TORPEDO); ensureTex3D(GFX_ENEMY_TORPEDO); ensureTex3D(GFX_VFX_TORPEDO_WAKE); }
+        if (hasJetsUnlocked()) { ensureTex3D(GFX_VFX_FIGHTER_JET); ensureTex3D(GFX_ENEMY_JET); ensureTex3D(GFX_VFX_JET_CONTRAIL); }
+        if (hasSatelliteUnlocked()) { ensureTex3D(GFX_OBJ_SATELLITE); ensureTex3D(GFX_ENEMY_SATELLITE); }
+
+        ensureTex3D(landmarkForTheater(th, 0));
+        ensureTex3D(landmarkForTheater(th, 1));
+        static const GfxId VESSELS[5] = {GFX_OBJ_RHIB_PATROL, GFX_OBJ_ARCTIC_ICEBREAKER, GFX_OBJ_TROPICAL_CATAMARAN, GFX_OBJ_CARGO_TANKER, GFX_OBJ_SAILING_SCHOONER};
+        ensureTex3D(VESSELS[vessel.kind % 5]);
+        for (int i = 0; i < propCount; ++i) ensureTex3D(seabedPropGfx(props[i].kind));
+
+        if (regionSupportsDolphins(th.region)) {
+            static const GfxId DJ[8] = {GFX_ANIM_DOLPHIN_0,GFX_ANIM_DOLPHIN_1,GFX_ANIM_DOLPHIN_2,GFX_ANIM_DOLPHIN_3,GFX_ANIM_DOLPHIN_4,GFX_ANIM_DOLPHIN_5,GFX_ANIM_DOLPHIN_6,GFX_ANIM_DOLPHIN_7};
+            static const GfxId DS[4] = {GFX_WILDLIFE_DOLPHIN_SWIM_0,GFX_WILDLIFE_DOLPHIN_SWIM_1,GFX_WILDLIFE_DOLPHIN_SWIM_2,GFX_WILDLIFE_DOLPHIN_SWIM_3};
+            for (int i = 0; i < 8; ++i) ensureTex3D(DJ[i]);
+            for (int i = 0; i < 4; ++i) ensureTex3D(DS[i]);
+        }
+
+        for (int i = 0; i < 4 && i < MAX_MARINE; ++i) {
+            for (int f = 0; f < 4; ++f) ensureTex3D(wildlifeGfxFor(marine[i].species, f));
+        }
+        for (int i = 0; i < MAX_SCHOOLS; ++i) {
+            ensureTex3D(fishGfxFor(schools[i].kind, 1));
+            ensureTex3D(fishGfxFor(schools[i].kind, 2));
+        }
+        if (crabs[0].kind >= 0) {
+            GfxId cid = (crabs[0].kind == 2) ? GFX_WILDLIFE_NAUTILUS : ((crabs[0].kind == 1) ? GFX_WILDLIFE_LOBSTER : GFX_WILDLIFE_CRAB);
+            ensureTex3D(cid);
+        }
+        static const GfxId GULL4[4]   = {GFX_ANIM_SEAGULL_0,GFX_ANIM_SEAGULL_2,GFX_ANIM_SEAGULL_4,GFX_ANIM_SEAGULL_6};
+        static const GfxId PARROT4[4] = {GFX_ANIM_PARROT_0,GFX_ANIM_PARROT_2,GFX_ANIM_PARROT_4,GFX_ANIM_PARROT_6};
+        static const GfxId ALBAT4[4]  = {GFX_ANIM_ALBATROSS_0,GFX_ANIM_ALBATROSS_1,GFX_ANIM_ALBATROSS_2,GFX_ANIM_ALBATROSS_3};
+        for (int f = 0; f < 4; ++f) {
+            ensureTex3D(birds[0].kind == 1 ? PARROT4[f] : (birds[0].kind == 3 ? ALBAT4[f] : GULL4[f]));
+        }
     }
 
     void tryRotatePlayerShip(int c, int r) {
@@ -1177,9 +1322,9 @@ struct NavalGame {
         if (ok) { s.c0 = nc0; s.r0 = nr0; s.horiz = nh; playSynth(fbCrate, sizeof(fbCrate), 11025, 75); setTicker("SHIP ROTATED!"); }
     }
 
-    void spawnFx(bool onPlayer, int kind, float gx, float gy, float scale = 1.0f, bool enemyTint = false) {
+    void spawnFx(bool onPlayer, int kind, float gx, float gy, float scale = 1.0f, bool enemyTint = false, float yH = 0.08f) {
         for (int i = 0; i < MAX_FX; ++i) {
-            if (!fx[i].active) { fx[i] = {true, onPlayer, kind, gx, gy, 0.0f, scale, enemyTint}; return; }
+            if (!fx[i].active) { fx[i] = {true, onPlayer, kind, gx, gy, yH, 0.0f, scale, enemyTint}; return; }
         }
     }
 
@@ -1237,8 +1382,12 @@ struct NavalGame {
 
         for (int i = 0; i < MAX_DROPS; ++i) drops[i] = {rndF(), rndF(), 0.28f + rndF() * 0.35f};
 
+        gCam.targetZoom = 1.0f; gCam.zoom = 1.0f; gCam.panX = 0.0f; gCam.panZ = 0.0f;
+        gCam.snapToTactical();
+        preloadStageVRAM();
+
         if (!gNitroOk) {
-            setTicker("NITROFS NOT LOADED - RUNNING FALLBACK MODE");
+            setTicker("NITROFS NOT LOADED - RUNNING 3D FALLBACK");
         } else {
             switch (stage) {
                 case 10: setTicker("NEW CLASS: 1-CELL ATTACK GUNBOATS DEPLOYED!"); break;
@@ -1250,7 +1399,7 @@ struct NavalGame {
                 case 60: setTicker("WARNING: ENEMY ARMADA UNLOCKED SMART WEAPONS!"); break;
                 case 62: setTicker("UNLOCKED: TWIN FIGHTER JETS ONLINE!"); break;
                 case 66: setTicker("UNLOCKED: ORBITAL SPY SATELLITE ONLINE!"); break;
-                default: setTicker("CRIMSON ARMADA DEPLOYED - STRIKE SMART!"); break;
+                default: setTicker("3D HD ENGINE READY - TAP TO FIRE | L/R ZOOM!"); break;
             }
         }
         if (persistSave) saveProgress(stage, gBestScore, gAudioOn);
@@ -1265,14 +1414,16 @@ struct NavalGame {
         return false;
     }
 
-    void spawnMissile(float sx, float sy, int tc, int tr, bool enemy, bool salvo) {
+    int spawnMissile(float sx, float sy, int tc, int tr, bool enemy, bool salvo) {
         for (int i = 0; i < MAX_MISSILES; ++i) {
             if (!missiles[i].active) {
-                missiles[i] = {true, enemy, salvo, sx, sy, tc + 0.5f, tr + 0.5f, tc, tr, 0.0f, salvo ? 0.62f : 0.52f};
-                spawnFx(enemy, 3, sx, sy, 1.0f, enemy);
-                return;
+                float dur = enemy ? (salvo ? 0.65f : 0.55f) : (salvo ? 0.85f : 0.78f);
+                missiles[i] = {true, enemy, salvo, sx, sy, tc + 0.5f, tr + 0.5f, tc, tr, 0.0f, dur, 0.0f};
+                spawnFx(enemy, 3, sx, sy, 1.35f, enemy, 0.20f);
+                return i;
             }
         }
+        return -1;
     }
 
     void resolvePlayerImpacts(const int* cols, const int* rows, int count, bool fromSpecial, bool suppressMissSplashes = false, bool suppressTurnEnd = false) {
@@ -1287,6 +1438,8 @@ struct NavalGame {
 
         bool anyHit = false, anyMine = false, anyCrate = false, repairedHull = false;
         const Ship* sunkShip = nullptr;
+        int focusC = (count > 0) ? cols[0] : cursorC;
+        int focusR = (count > 0) ? rows[0] : cursorR;
 
         while (qHead < qTail) {
             int tc = qC[qHead], tr = qR[qHead]; qHead++;
@@ -1298,7 +1451,8 @@ struct NavalGame {
                     features[f].triggered = true;
                     if (features[f].kind == 0) {
                         anyMine = true;
-                        spawnFx(false, 0, tc + 0.5f, tr + 0.5f, 1.5f);
+                        spawnFx(false, 0, tc + 0.5f, tr + 0.5f, 1.85f, false, 0.25f);
+                        spawnFx(false, 4, tc + 0.5f, tr + 0.5f, 2.2f, false, 0.06f);
                         for (int dr = -1; dr <= 1; ++dr) for (int dc = -1; dc <= 1; ++dc) {
                             int nc = tc + dc, nr = tr + dr;
                             if (nc >= 0 && nc < gridN && nr >= 0 && nr < gridN && !vis[nr][nc]) { qC[qTail] = nc; qR[qTail] = nr; qTail++; }
@@ -1336,25 +1490,41 @@ struct NavalGame {
                 if (enemyFog[tr][tc] != 2) totalHits++;
                 enemyFog[tr][tc] = 2;
                 anyHit = true;
+                focusC = tc; focusR = tr;
                 bool sunk = isShipSunk(enemyShips[hitIdx], enemyFog);
                 if (sunk) {
                     sunkShip = &enemyShips[hitIdx];
                     if (enemyShips[hitIdx].sinkAnim == 0.0f) enemyShips[hitIdx].sinkAnim = 0.01f;
                 }
-                score += (sunk ? 250 : 100) * (1 + (hitStreak < 3 ? hitStreak : 3)); if (score > gBestScore) gBestScore = score;
-                spawnFx(false, 0, tc + 0.5f, tr + 0.5f, sunk ? 1.5f : 1.05f);
-                shakeMag = sunk ? 5.5f : 3.0f;
+                score += (sunk ? 250 : 100) * (1 + (hitStreak < 3 ? hitStreak : 3));
+                if (score > gBestScore) gBestScore = score;
+                spawnFx(false, 0, tc + 0.5f, tr + 0.5f, sunk ? 1.95f : 1.45f, false, 0.22f);
+                spawnFx(false, 4, tc + 0.5f, tr + 0.5f, sunk ? 2.4f : 1.65f, false, 0.05f);
+                shakeMag = sunk ? 0.28f : 0.16f;
             } else {
                 if (enemyFog[tr][tc] != 2) enemyFog[tr][tc] = 1;
-                if (!suppressMissSplashes) spawnFx(false, 1, tc + 0.5f, tr + 0.5f, 1.0f);
+                if (!suppressMissSplashes) {
+                    spawnFx(false, 1, tc + 0.5f, tr + 0.5f, 1.35f, false, 0.18f);
+                    spawnFx(false, 4, tc + 0.5f, tr + 0.5f, 1.25f, false, 0.04f);
+                }
             }
+        }
+
+        if (gCam.mode == CAM_MISSILE_FOLLOW) {
+            gCam.mode = CAM_IMPACT_SLOWMO;
+            gCam.trackMissileIdx = -1;
+            gCam.impactX = gridToWorldX(focusC + 0.5f);
+            gCam.impactZ = gridToWorldZ(focusR + 0.5f);
+            gCam.impactDur = (sunkShip || anyMine) ? 1.25f : (anyHit ? 1.00f : 0.72f);
+            gCam.impactTimer = gCam.impactDur;
+            gCam.timeScale = (sunkShip || anyMine || anyHit) ? 0.22f : 0.34f;
         }
 
         bool allDead = true;
         for (int s = 0; s < enemyShipCount; ++s) if (!isShipSunk(enemyShips[s], enemyFog)) { allDead = false; break; }
         if (allDead) {
             status = 1;
-            statusLockFrames = 75; // 1.25s grace period so rapid tapping never accidentally skips a stage!
+            statusLockFrames = 75;
             enemyDelayFrames = 0;
             returnDelayFrames = 0;
             score = ((score > 300) ? score : 300) + stage * 30;
@@ -1442,11 +1612,12 @@ struct NavalGame {
                     sunkShip = &playerShips[hitIdx];
                     if (playerShips[hitIdx].sinkAnim == 0.0f) playerShips[hitIdx].sinkAnim = 0.01f;
                 }
-                spawnFx(true, 0, tc + 0.5f, tr + 0.5f, sunk ? 1.5f : 1.05f);
-                shakeMag = sunk ? 5.5f : 3.2f;
+                spawnFx(true, 0, tc + 0.5f, tr + 0.5f, sunk ? 1.85f : 1.35f, false, 0.22f);
+                spawnFx(true, 4, tc + 0.5f, tr + 0.5f, 1.5f, true, 0.05f);
+                shakeMag = sunk ? 0.26f : 0.14f;
             } else {
                 if (playerHits[tr][tc] == 0 || playerHits[tr][tc] == 3) playerHits[tr][tc] = 1;
-                if (!suppressMiss) spawnFx(true, 1, tc + 0.5f, tr + 0.5f, 1.0f);
+                if (!suppressMiss) spawnFx(true, 1, tc + 0.5f, tr + 0.5f, 1.25f, false, 0.16f);
             }
         }
         if (anyHit) {
@@ -1597,7 +1768,7 @@ struct NavalGame {
                     }
                     if (bsum > 0) {
                         enemyCharges[W_SONAR]--; showFleetForEnemySpecial();
-                        spawnFx(true, 2, bc + 0.5f, br + 0.5f, 1.3f, true);
+                        spawnFx(true, 2, bc + 0.5f, br + 0.5f, 1.6f, true, 0.06f);
                         playSfxId(SFX_ENV_UNDERWATER_SONAR_ECHO, 110);
                         for (int dr = -1; dr <= 1; ++dr) for (int dc = -1; dc <= 1; ++dc) {
                             int nc = bc + dc, nr = br + dr;
@@ -1725,12 +1896,12 @@ struct NavalGame {
     void fireAtCell(int c, int r) {
         if (status != 0) { if (statusLockFrames <= 0) initStage(status == 1 ? stage + 1 : stage); return; }
         if (showPlayerOnBot) { tryRotatePlayerShip(c, r); return; }
-        if (!playerTurn || hasActiveProjectiles()) return;
+        if (!playerTurn || hasActiveProjectiles() || gCam.mode == CAM_MISSILE_FOLLOW || gCam.mode == CAM_IMPACT_SLOWMO) return;
         if (c < 0 || c >= gridN || r < 0 || r >= gridN) return;
 
         if (activeWeapon == W_SONAR && charges[W_SONAR] > 0) {
             charges[W_SONAR]--; activeWeapon = W_CANNON;
-            spawnFx(false, 2, c + 0.5f, r + 0.5f, 1.35f);
+            spawnFx(false, 2, c + 0.5f, r + 0.5f, 1.6f, false, 0.06f);
             playSynth(fbSonar, sizeof(fbSonar), 11025, 110);
             playSfxId(SFX_ENV_UNDERWATER_SONAR_ECHO, 108);
             playRadioCat(RC_RECON, 2, 118, SFX_RADIO_RECON_01);
@@ -1768,11 +1939,12 @@ struct NavalGame {
         }
         if (activeWeapon == W_SALVO && charges[W_SALVO] > 0) {
             const int dcs[5] = {0, -1, 1, 0, 0}, drs[5] = {0, 0, 0, -1, 1};
-            int cnt = 0;
+            int cnt = 0, firstIdx = -1;
             for (int k = 0; k < 5; ++k) {
                 int nc = c + dcs[k], nr = r + drs[k];
                 if (nc >= 0 && nc < gridN && nr >= 0 && nr < gridN && (enemyFog[nr][nc] == 0 || enemyFog[nr][nc] == 3)) {
-                    spawnMissile(gridN * (0.22f + cnt * 0.14f), gridN + 0.58f, nc, nr, false, true);
+                    int mi = spawnMissile(gridN * (0.22f + cnt * 0.14f), gridN + 0.58f, nc, nr, false, true);
+                    if (firstIdx < 0) firstIdx = mi;
                     cnt++;
                 }
             }
@@ -1781,6 +1953,11 @@ struct NavalGame {
                 playSynth(fbCannon, sizeof(fbCannon), 11800, 115);
                 playRadioCat(RC_SALVO, 2, 120);
                 setTicker("5-ROCKET CROSS SALVO LAUNCHED!");
+                if (gCam.followEnabled && firstIdx >= 0) {
+                    gCam.mode = CAM_MISSILE_FOLLOW;
+                    gCam.trackMissileIdx = firstIdx;
+                    gCam.timeScale = 1.0f;
+                }
             }
             return;
         }
@@ -1803,7 +1980,12 @@ struct NavalGame {
         shotsFired++;
         playSynth(fbCannon, sizeof(fbCannon), 11025, 105);
         if (rndInt(100) < 38) playRadioCat(RC_LAUNCH, 1, 108);
-        spawnMissile(gridN * 0.5f, gridN + 0.56f, c, r, false, false);
+        int mi = spawnMissile(gridN * 0.5f, gridN + 0.56f, c, r, false, false);
+        if (gCam.followEnabled && mi >= 0) {
+            gCam.mode = CAM_MISSILE_FOLLOW;
+            gCam.trackMissileIdx = mi;
+            gCam.timeScale = 1.0f;
+        }
     }
 
     void triggerSatellite() {
@@ -1815,14 +1997,100 @@ struct NavalGame {
         setTicker("ORBITAL SATELLITE SCANNING OCEAN...");
     }
 
-    void stepSim(float dt) {
+    void updateCamera3D(float realDt) {
+        gCam.zoom = lerpf(gCam.zoom, gCam.targetZoom, clampf(realDt * 11.0f, 0.0f, 1.0f));
+        float maxPan = (gCam.zoom > 1.02f) ? (BOARD_HALF * (1.0f - 1.0f / gCam.zoom) + 0.55f) : 0.0f;
+        gCam.panX = clampf(gCam.panX, -maxPan, maxPan);
+        gCam.panZ = clampf(gCam.panZ, -maxPan, maxPan);
+
+        float desEx, desEy, desEz, desTx, desTy, desTz;
+        float smooth = clampf(realDt * 9.5f, 0.0f, 1.0f);
+
+        if (gCam.mode == CAM_MISSILE_FOLLOW && gCam.trackMissileIdx >= 0 && missiles[gCam.trackMissileIdx].active) {
+            const Missile& m = missiles[gCam.trackMissileIdx];
+            float p = m.prog;
+            float mx = gridToWorldX(lerpf(m.sx, m.tx, p));
+            float mz = gridToWorldZ(lerpf(m.sy, m.ty, p));
+            float my = fastSin(p * 3.14159f) * 2.25f + 0.16f;
+            float tx = gridToWorldX(m.tx);
+            float tz = gridToWorldZ(m.ty);
+
+            float dirX = tx - gridToWorldX(m.sx);
+            float dirZ = tz - gridToWorldZ(m.sy);
+            float len = sqrtf(dirX * dirX + dirZ * dirZ);
+            if (len < 0.01f) { dirX = 0.0f; dirZ = -1.0f; } else { dirX /= len; dirZ /= len; }
+            float sideX = -dirZ, sideZ = dirX;
+
+            float backDist = lerpf(2.35f, 1.65f, p);
+            float sideOff  = lerpf(0.85f, 0.55f, p);
+            desEx = mx - dirX * backDist + sideX * sideOff;
+            desEy = my + lerpf(1.35f, 1.10f, p);
+            desEz = mz - dirZ * backDist + sideZ * sideOff;
+            if (desEy < 1.15f) desEy = 1.15f;
+
+            desTx = lerpf(mx, tx, 0.35f + p * 0.45f);
+            desTy = lerpf(my, 0.15f, p * 0.75f);
+            desTz = lerpf(mz, tz, 0.35f + p * 0.45f);
+
+            if (p >= 0.78f) gCam.timeScale = lerpf(gCam.timeScale, 0.24f, clampf(realDt * 14.0f, 0.0f, 1.0f));
+            else gCam.timeScale = 1.0f;
+
+            gCam.letterbox = lerpf(gCam.letterbox, 1.0f, clampf(realDt * 8.0f, 0.0f, 1.0f));
+            smooth = clampf(realDt * 12.0f, 0.0f, 1.0f);
+        } else if (gCam.mode == CAM_IMPACT_SLOWMO) {
+            float el = gCam.impactDur - gCam.impactTimer;
+            float ang = 0.35f + el * 0.55f;
+            float dist = 2.45f + el * 0.45f;
+            desEx = gCam.impactX + fastSin(ang) * dist * 0.55f;
+            desEy = 1.85f + el * 0.25f;
+            desEz = gCam.impactZ + fastCos(ang) * dist;
+            desTx = gCam.impactX;
+            desTy = 0.25f;
+            desTz = gCam.impactZ;
+            gCam.letterbox = lerpf(gCam.letterbox, 1.0f, clampf(realDt * 10.0f, 0.0f, 1.0f));
+            gCam.impactTimer -= realDt;
+            if (gCam.impactTimer <= 0.0f) {
+                gCam.mode = CAM_RETURN;
+                gCam.returnTimer = 0.36f;
+                gCam.timeScale = 1.0f;
+            }
+            smooth = clampf(realDt * 10.0f, 0.0f, 1.0f);
+        } else if (gCam.mode == CAM_RETURN) {
+            gCam.computeTacticalPose(desEx, desEy, desEz, desTx, desTy, desTz);
+            gCam.timeScale = 1.0f;
+            gCam.letterbox = lerpf(gCam.letterbox, 0.0f, clampf(realDt * 10.0f, 0.0f, 1.0f));
+            gCam.returnTimer -= realDt;
+            if (gCam.returnTimer <= 0.0f) {
+                gCam.mode = CAM_TACTICAL;
+                gCam.letterbox = 0.0f;
+            }
+            smooth = clampf(realDt * 11.0f, 0.0f, 1.0f);
+        } else {
+            gCam.computeTacticalPose(desEx, desEy, desEz, desTx, desTy, desTz);
+            gCam.timeScale = 1.0f;
+            gCam.letterbox = lerpf(gCam.letterbox, 0.0f, clampf(realDt * 10.0f, 0.0f, 1.0f));
+            smooth = clampf(realDt * 14.0f, 0.0f, 1.0f);
+        }
+
+        gCam.eyeX = lerpf(gCam.eyeX, desEx, smooth);
+        gCam.eyeY = lerpf(gCam.eyeY, desEy, smooth);
+        gCam.eyeZ = lerpf(gCam.eyeZ, desEz, smooth);
+        gCam.tgtX = lerpf(gCam.tgtX, desTx, smooth);
+        gCam.tgtY = lerpf(gCam.tgtY, desTy, smooth);
+        gCam.tgtZ = lerpf(gCam.tgtZ, desTz, smooth);
+    }
+
+    void stepSim(float realDt) {
+        updateCamera3D(realDt);
+        const float dt = realDt * gCam.timeScale;
         const TheaterDef& th = curTheater();
+
         timeSec += dt;
         wxPhase += dt * 0.034f;
-        radarDeg += dt * 65.0f; if (radarDeg >= 360.0f) radarDeg -= 360.0f;
-        if (shakeMag > 0.05f) shakeMag *= 0.86f; else shakeMag = 0.0f;
-        if (alertFlash > 0.0f) alertFlash = fmaxf(0.0f, alertFlash - dt * 1.8f);
-        if (lightningFlash > 0.0f) lightningFlash = fmaxf(0.0f, lightningFlash - dt * 3.5f);
+        radarDeg += realDt * 65.0f; if (radarDeg >= 360.0f) radarDeg -= 360.0f;
+        if (shakeMag > 0.005f) shakeMag *= 0.88f; else shakeMag = 0.0f;
+        if (alertFlash > 0.0f) alertFlash = fmaxf(0.0f, alertFlash - realDt * 1.8f);
+        if (lightningFlash > 0.0f) lightningFlash = fmaxf(0.0f, lightningFlash - realDt * 3.5f);
         if (gRadioFramesLeft > 0 && --gRadioFramesLeft == 0) gRadioCurPrio = 0;
 
         WeatherType curWx = th.wx[((int)wxPhase) & 3];
@@ -1838,7 +2106,7 @@ struct NavalGame {
         updateAudioAmbience(wantAmb);
 
         if (curWx == WX_STORM) {
-            nextLightning -= dt;
+            nextLightning -= realDt;
             if (nextLightning <= 0.0f) {
                 lightningFlash = 1.0f;
                 playSfxId(SFX_ENV_THUNDER_DISTANT_ROLL, 92);
@@ -1847,13 +2115,13 @@ struct NavalGame {
         }
 
         if (status == 0) {
-            nextChatter -= dt;
+            nextChatter -= realDt;
             if (nextChatter <= 0.0f) {
                 nextChatter = 18.0f + rndF() * 14.0f;
                 if (rndInt(100) < 22) playSfxId(SFX_COMMS_MORSE_BRIDGE, 48);
                 else playRadioCat(shotsFired == 0 ? RC_START : RC_CHATTER, 1, 92);
             }
-            nextWildlifeSfx -= dt;
+            nextWildlifeSfx -= realDt;
             if (nextWildlifeSfx <= 0.0f) {
                 nextWildlifeSfx = 7.5f + rndF() * 6.5f;
                 SfxId pool[10]; int pCnt = 0;
@@ -1867,7 +2135,7 @@ struct NavalGame {
                 pool[pCnt++] = SFX_ENV_UNDERWATER_BUBBLES_RISE;
                 playSfxId(pool[rndInt(pCnt)], 54);
             }
-            nextAtmoSfx -= dt;
+            nextAtmoSfx -= realDt;
             if (nextAtmoSfx <= 0.0f) {
                 nextAtmoSfx = 7.0f + rndF() * 7.5f;
                 static const SfxId DECK_SFX[12] = {
@@ -1883,7 +2151,7 @@ struct NavalGame {
                 else if (curWx == WX_STORM && rndInt(2) == 0) pick = (rndInt(2) == 0) ? SFX_ENV_RAIN_SQUALL_SWELL : SFX_ENV_WIND_GUST_HOWL;
                 playSfxId(pick, 52);
             }
-            nextFireSfx -= dt;
+            nextFireSfx -= realDt;
             if (nextFireSfx <= 0.0f) {
                 nextFireSfx = 5.2f + rndF() * 4.5f;
                 int burning = 0;
@@ -1899,9 +2167,11 @@ struct NavalGame {
                 setTicker(status == 1 ? "VICTORY! TAP OR PRESS A FOR NEXT STAGE" : "DEFEAT! TAP OR PRESS A TO RETRY");
             }
         }
-        if (status == 0 && enemyDelayFrames > 0 && --enemyDelayFrames == 0) executeEnemyTurn();
-        if (status == 0 && returnDelayFrames > 0 && --returnDelayFrames == 0) {
-            showPlayerOnBot = false; autoReturnEnemy = false; playerTurn = true;
+        if (status == 0 && gCam.mode == CAM_TACTICAL) {
+            if (enemyDelayFrames > 0 && --enemyDelayFrames == 0) executeEnemyTurn();
+            if (returnDelayFrames > 0 && --returnDelayFrames == 0) {
+                showPlayerOnBot = false; autoReturnEnemy = false; playerTurn = true;
+            }
         }
 
         for (int i = 0; i < enemyShipCount; ++i)
@@ -1916,6 +2186,14 @@ struct NavalGame {
         for (int i = 0; i < MAX_MISSILES; ++i) {
             if (!missiles[i].active) continue;
             missiles[i].prog += dt / missiles[i].dur;
+            missiles[i].smokeAcc += dt;
+            if (missiles[i].smokeAcc >= 0.045f && missiles[i].prog < 0.94f) {
+                missiles[i].smokeAcc = 0.0f;
+                float mgx = lerpf(missiles[i].sx, missiles[i].tx, missiles[i].prog);
+                float mgy = lerpf(missiles[i].sy, missiles[i].ty, missiles[i].prog);
+                float my  = fastSin(missiles[i].prog * 3.14159f) * 2.25f + 0.14f;
+                spawnFx(missiles[i].enemy, 5, mgx, mgy, 0.85f, missiles[i].enemy, my);
+            }
             if (missiles[i].prog >= 1.0f) {
                 missiles[i].active = false;
                 if (missiles[i].enemy) { eCols[eCnt] = missiles[i].tc; eRows[eCnt] = missiles[i].tr; eCnt++; }
@@ -1945,7 +2223,7 @@ struct NavalGame {
                     } else {
                         int mc[MAX_GRID], mr[MAX_GRID], mCnt = 0;
                         for (int r = 0; r < gridN; ++r) if (enemyFog[r][torps[i].col] == 0) { mc[mCnt] = torps[i].col; mr[mCnt] = r; mCnt++; }
-                        spawnFx(false, 1, torps[i].col + 0.5f, 0.5f, 1.1f);
+                        spawnFx(false, 1, torps[i].col + 0.5f, 0.5f, 1.3f, false, 0.16f);
                         if (mCnt > 0) resolvePlayerImpacts(mc, mr, mCnt, true, true);
                         else startEnemyTurn();
                     }
@@ -1960,7 +2238,7 @@ struct NavalGame {
                     } else {
                         int mc[MAX_GRID], mr[MAX_GRID], mCnt = 0;
                         for (int r = 0; r < gridN; ++r) if (playerHits[r][torps[i].col] == 0) { mc[mCnt] = torps[i].col; mr[mCnt] = r; mCnt++; }
-                        spawnFx(true, 1, torps[i].col + 0.5f, gridN - 0.5f, 1.1f);
+                        spawnFx(true, 1, torps[i].col + 0.5f, gridN - 0.5f, 1.3f, false, 0.16f);
                         if (mCnt > 0) resolveEnemyImpacts(mc, mr, mCnt, true, true);
                         else { turnHits = 0; returnDelayFrames = 32; }
                     }
@@ -1999,7 +2277,7 @@ struct NavalGame {
                         for (int k = 0; k < playerShips[s].len && got < want; ++k) {
                             int sc = playerShips[s].horiz ? (playerShips[s].c0 + k) : playerShips[s].c0;
                             int sr = playerShips[s].horiz ? playerShips[s].r0 : (playerShips[s].r0 + k);
-                            if (playerHits[sr][sc] == 0) { playerHits[sr][sc] = 3; spawnFx(true, 2, sc + 0.5f, sr + 0.5f, 0.9f, true); got++; }
+                            if (playerHits[sr][sc] == 0) { playerHits[sr][sc] = 3; spawnFx(true, 2, sc + 0.5f, sr + 0.5f, 1.1f, true, 0.06f); got++; }
                         }
                     }
                     setTicker("ALERT! ENEMY SATELLITE LOCKED ONTO FLEET!");
@@ -2009,7 +2287,7 @@ struct NavalGame {
                         for (int k = 0; k < enemyShips[s].len && got < 2; ++k) {
                             int sc = enemyShips[s].horiz ? (enemyShips[s].c0 + k) : enemyShips[s].c0;
                             int sr = enemyShips[s].horiz ? enemyShips[s].r0 : (enemyShips[s].r0 + k);
-                            if (enemyFog[sr][sc] == 0) { enemyFog[sr][sc] = 3; spawnFx(false, 2, sc + 0.5f, sr + 0.5f, 0.9f); got++; }
+                            if (enemyFog[sr][sc] == 0) { enemyFog[sr][sc] = 3; spawnFx(false, 2, sc + 0.5f, sr + 0.5f, 1.1f, false, 0.06f); got++; }
                         }
                     }
                     setTicker("SATELLITE LOCKED ONTO 2 ENEMY TARGETS!");
@@ -2023,7 +2301,12 @@ struct NavalGame {
 
         for (int i = 0; i < MAX_FX; ++i) {
             if (!fx[i].active) continue;
-            fx[i].prog += dt * (fx[i].kind == 2 ? 0.95f : (fx[i].kind == 3 ? 2.1f : 1.48f));
+            float spd = 1.40f;
+            if (fx[i].kind == 2) spd = 0.90f;
+            else if (fx[i].kind == 3) spd = 2.0f;
+            else if (fx[i].kind == 4) spd = 1.65f;
+            else if (fx[i].kind == 5) { spd = 1.75f; fx[i].yH += dt * 0.25f; }
+            fx[i].prog += dt * spd;
             if (fx[i].prog >= 1.0f) fx[i].active = false;
         }
 
@@ -2060,13 +2343,21 @@ struct NavalGame {
                     dolphins[i].y += fastSin(dolphins[i].ang) * dolphins[i].spd * dt;
                     if (dolphins[i].x < 0.12f || dolphins[i].x > 0.88f) dolphins[i].ang = 3.14159f - dolphins[i].ang;
                     if (dolphins[i].y < 0.12f || dolphins[i].y > 0.88f) dolphins[i].ang = -dolphins[i].ang;
-                    dolphins[i].cd -= dt;
-                    if (dolphins[i].cd <= 0.0f) dolphins[i].jumpT = 0.01f;
+                    dolphins[i].cd -= dt * (gCam.zoom > 1.3f ? 1.5f : 1.0f);
+                    if (dolphins[i].cd <= 0.0f) {
+                        dolphins[i].jumpT = 0.01f;
+                        dolphins[i].breachSplash = false;
+                        spawnFx(showPlayerOnBot, 1, dolphins[i].x * gridN, dolphins[i].y * gridN, 0.72f, false, 0.06f);
+                    }
                 } else {
-                    dolphins[i].jumpT += dt * 0.72f;
-                    dolphins[i].x += fastCos(dolphins[i].ang) * dolphins[i].spd * 1.4f * dt;
-                    dolphins[i].y += fastSin(dolphins[i].ang) * dolphins[i].spd * 1.4f * dt;
-                    if (dolphins[i].jumpT >= 1.0f) { dolphins[i].jumpT = -1.0f; dolphins[i].cd = 4.5f + rndF() * 5.0f; }
+                    dolphins[i].jumpT += dt * 0.68f;
+                    dolphins[i].x += fastCos(dolphins[i].ang) * dolphins[i].spd * 1.45f * dt;
+                    dolphins[i].y += fastSin(dolphins[i].ang) * dolphins[i].spd * 1.45f * dt;
+                    if (dolphins[i].jumpT >= 1.0f) {
+                        spawnFx(showPlayerOnBot, 1, dolphins[i].x * gridN, dolphins[i].y * gridN, 0.80f, false, 0.06f);
+                        dolphins[i].jumpT = -1.0f;
+                        dolphins[i].cd = 2.6f + rndF() * 3.4f;
+                    }
                 }
             }
         }
@@ -2084,6 +2375,9 @@ struct NavalGame {
         heli.ang = HANG[heli.wp];
         heli.x += fastCos(heli.ang) * 0.075f * dt; heli.y += fastSin(heli.ang) * 0.075f * dt;
 
+        for (int i = 0; i < MAX_CLOUDS; ++i) {
+            clouds[i].x = wrap01(clouds[i].x + clouds[i].spd * dt);
+        }
         if (curWx == WX_STORM || curWx == WX_SNOW) {
             for (int i = 0; i < MAX_DROPS; ++i) {
                 drops[i].y = wrap01(drops[i].y + drops[i].spd * dt);
@@ -2095,137 +2389,643 @@ struct NavalGame {
 
 static NavalGame G;
 
-// Cached 64x64 composite water+seabed+caustics+weather tile (4,096 px once every ~4 frames instead of 70,564 px every frame!)
-static u16 gWaterTile[64 * 64];
-static uint32_t gWaterTileKey = 0xFFFFFFFFu;
-static bool gWaterTileValid = false;
+// =========================================================================
+// HARDWARE 3D RENDERING HELPERS (GL_QUADS, TILTED SPRITES, 3D ORTHO HUD)
+// =========================================================================
+static inline void drawFlatQuad3D(GfxId id, float cx, float y, float cz,
+                                  float w, float h, float rotRad,
+                                  int alpha, int polyId,
+                                  u8 r = 255, u8 g = 255, u8 b = 255,
+                                  bool flipX = false,
+                                  float uvOffU = 0.0f, float uvOffV = 0.0f, float uvScale = 1.0f) {
+    int tid = (id >= 0 && (uint32_t)id < gGfxCount) ? gTexHandle[id] : -1;
+    if (tid < 0) return;
+    const Gfx3DEntry& e = gGfxTable[id];
 
-static void updateWaterTile(BiomeRegion reg, WeatherType wx, int ox, int oy, int cxOff, int cyOff) {
-    uint32_t key = ((uint32_t)reg << 24) | ((uint32_t)wx << 20) |
-                   (((uint32_t)ox & 63u) << 14) | (((uint32_t)oy & 63u) << 8) |
-                   (((uint32_t)cxOff & 31u) << 3) | ((uint32_t)cyOff & 7u);
-    if (gWaterTileValid && key == gWaterTileKey) return;
+    glPolyFmt(POLY_ALPHA(alpha) | POLY_CULL_NONE | POLY_ID(polyId));
+    glBindTexture(0, tid);
+    glColor3b(r, g, b);
 
-    int sbW = 0, sbH = 0, ocW = 0, ocH = 0, caW = 0, caH = 0;
-    const u16* sbData = getGfxPixels(seabedForRegion(reg), sbW, sbH);
-    const u16* ocData = getGfxPixels(GFX_TEX_OCEAN_DEEP, ocW, ocH);
-    const u16* caData = getGfxPixels(GFX_VFX_SEABED_CAUSTICS, caW, caH);
-    if (!sbData || !ocData) { gWaterTileValid = false; return; }
+    float ou = wrap01(uvOffU);
+    float ov = wrap01(uvOffV);
+    t16 u0 = floattot16(ou * (float)e.w);
+    t16 v0 = floattot16(ov * (float)e.h);
+    t16 u1 = floattot16((ou + uvScale) * (float)e.w);
+    t16 v1 = floattot16((ov + uvScale) * (float)e.h);
+    if (flipX) { t16 tmp = u0; u0 = u1; u1 = tmp; }
 
-    bool showCaustics = (caData && (wx == WX_CLEAR || wx == WX_SUNSET));
-    u16 tintCol = 0;
-    int tintMode = 0;
-    if (wx == WX_NIGHT)       { tintCol = rgb8(4, 12, 30);    tintMode = 2; }
-    else if (wx == WX_SUNSET) { tintCol = rgb8(140, 62, 54);  tintMode = 1; }
-    else if (wx == WX_MIST)   { tintCol = rgb8(150, 175, 190);tintMode = 1; }
-    else if (wx == WX_AURORA) { tintCol = rgb8(30, 145, 125); tintMode = 1; }
-
-    for (int y = 0; y < 64; ++y) {
-        u16* dst = gWaterTile + (y << 6);
-        const u16* sbRow = sbData + (y << 6);
-        const u16* ocRow = ocData + (((y + oy) & 63) << 6);
-        const u16* caRow = showCaustics ? (caData + (((y + cyOff) & 63) << 6)) : nullptr;
-        for (int x = 0; x < 64; ++x) {
-            u16 w = fastBlend50(sbRow[x], ocRow[(x + ox) & 63]);
-            if (caRow) w = fastAddCaustic(w, caRow[(x + cxOff) & 63]);
-            if (tintMode == 1) w = fastBlend25(w, tintCol);
-            else if (tintMode == 2) w = fastBlend50(w, tintCol);
-            dst[x] = w;
-        }
-    }
-    gWaterTileKey = key;
-    gWaterTileValid = true;
+    float hw = w * 0.5f, hh = h * 0.5f;
+    glPushMatrix();
+    glTranslatef(cx, y, cz);
+    if (rotRad != 0.0f) glRotatef(rotRad * 57.29578f, 0.0f, 1.0f, 0.0f);
+    glBegin(GL_QUADS);
+    glTexCoord2t16(u0, v0); glVertex3v16(floattov16(-hw), 0, floattov16(-hh));
+    glTexCoord2t16(u1, v0); glVertex3v16(floattov16( hw), 0, floattov16(-hh));
+    glTexCoord2t16(u1, v1); glVertex3v16(floattov16( hw), 0, floattov16( hh));
+    glTexCoord2t16(u0, v1); glVertex3v16(floattov16(-hw), 0, floattov16( hh));
+    glEnd();
+    glPopMatrix(1);
 }
 
-static void drawOceanBoard(u16* fb, int bx, int by, int bw, int bh, bool isPlayerBoard, bool interactive) {
+static inline void drawTiltedQuad3D(GfxId id, float cx, float y, float cz,
+                                    float w, float h, float pitchDeg, float yawDeg, float rollDeg,
+                                    int alpha, int polyId,
+                                    u8 r = 255, u8 g = 255, u8 b = 255, bool flipX = false) {
+    int tid = (id >= 0 && (uint32_t)id < gGfxCount) ? gTexHandle[id] : -1;
+    if (tid < 0) return;
+    const Gfx3DEntry& e = gGfxTable[id];
+
+    glPolyFmt(POLY_ALPHA(alpha) | POLY_CULL_NONE | POLY_ID(polyId));
+    glBindTexture(0, tid);
+    glColor3b(r, g, b);
+
+    t16 u0 = 0, v0 = 0;
+    t16 u1 = inttot16(e.w), v1 = inttot16(e.h);
+    if (flipX) { t16 tmp = u0; u0 = u1; u1 = tmp; }
+
+    float hw = w * 0.5f, hh = h * 0.5f;
+    glPushMatrix();
+    glTranslatef(cx, y, cz);
+    if (yawDeg != 0.0f)   glRotatef(yawDeg,   0.0f, 1.0f, 0.0f);
+    if (pitchDeg != 0.0f) glRotatef(pitchDeg, 1.0f, 0.0f, 0.0f);
+    if (rollDeg != 0.0f)  glRotatef(rollDeg,  0.0f, 0.0f, 1.0f);
+    glBegin(GL_QUADS);
+    glTexCoord2t16(u0, v0); glVertex3v16(floattov16(-hw), floattov16( hh), 0);
+    glTexCoord2t16(u1, v0); glVertex3v16(floattov16( hw), floattov16( hh), 0);
+    glTexCoord2t16(u1, v1); glVertex3v16(floattov16( hw), floattov16(-hh), 0);
+    glTexCoord2t16(u0, v1); glVertex3v16(floattov16(-hw), floattov16(-hh), 0);
+    glEnd();
+    glPopMatrix(1);
+}
+
+static inline void drawColorFlatQuad3D(float cx, float y, float cz, float w, float h,
+                                       int alpha, int polyId, u8 r, u8 g, u8 b) {
+    glPolyFmt(POLY_ALPHA(alpha) | POLY_CULL_NONE | POLY_ID(polyId));
+    glBindTexture(0, 0);
+    glColor3b(r, g, b);
+    float hw = w * 0.5f, hh = h * 0.5f;
+    glPushMatrix();
+    glTranslatef(cx, y, cz);
+    glBegin(GL_QUADS);
+    glVertex3v16(floattov16(-hw), 0, floattov16(-hh));
+    glVertex3v16(floattov16( hw), 0, floattov16(-hh));
+    glVertex3v16(floattov16( hw), 0, floattov16( hh));
+    glVertex3v16(floattov16(-hw), 0, floattov16( hh));
+    glEnd();
+    glPopMatrix(1);
+}
+
+static inline void drawOutlineBox3D(float x0, float z0, float x1, float z1, float y, float thick,
+                                    int polyId, u8 r, u8 g, u8 b) {
+    float cx = (x0 + x1) * 0.5f, cz = (z0 + z1) * 0.5f;
+    float w = x1 - x0, h = z1 - z0;
+    drawColorFlatQuad3D(cx, y, z0, w, thick, 31, polyId, r, g, b);
+    drawColorFlatQuad3D(cx, y, z1, w, thick, 31, polyId, r, g, b);
+    drawColorFlatQuad3D(x0, y, cz, thick, h, 31, polyId, r, g, b);
+    drawColorFlatQuad3D(x1, y, cz, thick, h, 31, polyId, r, g, b);
+}
+
+// 3D Orthographic HUD (256x192 mapped to 4.0 x 3.0; z in [+2.2 .. +3.6] is ALWAYS in front of 3D world!)
+static inline void hudRect(float px, float py, float pw, float ph, u8 r, u8 g, u8 b, int alpha = 31, int pid = 20, float z = 2.4f) {
+    glPolyFmt(POLY_ALPHA(alpha) | POLY_CULL_NONE | POLY_ID(pid));
+    glBindTexture(0, 0);
+    glColor3b(r, g, b);
+    v16 x0 = floattov16(px * (1.0f / 64.0f));
+    v16 y0 = floattov16(py * (1.0f / 64.0f));
+    v16 x1 = floattov16((px + pw) * (1.0f / 64.0f));
+    v16 y1 = floattov16((py + ph) * (1.0f / 64.0f));
+    v16 vz = floattov16(z);
+    glBegin(GL_QUADS);
+    glVertex3v16(x0, y0, vz);
+    glVertex3v16(x1, y0, vz);
+    glVertex3v16(x1, y1, vz);
+    glVertex3v16(x0, y1, vz);
+    glEnd();
+}
+
+static inline void hudBorder(float px, float py, float pw, float ph, u8 r, u8 g, u8 b, float z = 2.5f) {
+    hudRect(px, py, pw, 1.0f, r, g, b, 31, 21, z);
+    hudRect(px, py + ph - 1.0f, pw, 1.0f, r, g, b, 31, 21, z);
+    hudRect(px, py, 1.0f, ph, r, g, b, 31, 21, z);
+    hudRect(px + pw - 1.0f, py, 1.0f, ph, r, g, b, 31, 21, z);
+}
+
+static void hudText(float px, float py, const char* s, u8 r, u8 g, u8 b, float scale = 1.0f, float z = 2.7f) {
+    if (gFontTexId < 0 || !s) return;
+    glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(22));
+    glBindTexture(0, gFontTexId);
+    glColor3b(r, g, b);
+    v16 vz = floattov16(z);
+    float cx = px;
+    float cw = 8.0f * scale;
+    float ch = 8.0f * scale;
+    glBegin(GL_QUADS);
+    while (*s) {
+        int gi = glyphIndexOf(*s++);
+        int gx = (gi & 7) * 8;
+        int gy = (gi >> 3) * 8;
+        t16 u0 = inttot16(gx), v0 = inttot16(gy);
+        t16 u1 = inttot16(gx + 8), v1 = inttot16(gy + 8);
+        v16 x0 = floattov16((cx - 2.0f * scale) * (1.0f / 64.0f));
+        v16 y0 = floattov16((py - 1.0f * scale) * (1.0f / 64.0f));
+        v16 x1 = floattov16((cx - 2.0f * scale + cw) * (1.0f / 64.0f));
+        v16 y1 = floattov16((py - 1.0f * scale + ch) * (1.0f / 64.0f));
+        glTexCoord2t16(u0, v0); glVertex3v16(x0, y0, vz);
+        glTexCoord2t16(u1, v0); glVertex3v16(x1, y0, vz);
+        glTexCoord2t16(u1, v1); glVertex3v16(x1, y1, vz);
+        glTexCoord2t16(u0, v1); glVertex3v16(x0, y1, vz);
+        cx += 4.0f * scale;
+    }
+    glEnd();
+}
+
+// =========================================================================
+// MAIN HARDWARE 3D SCENE RENDERER (BOTTOM TOUCH SCREEN @ 60 FPS!)
+// =========================================================================
+static void render3DBottomScreen() {
     const TheaterDef& th = G.curTheater();
     WeatherType wx = th.wx[((int)G.wxPhase) & 3];
+    bool isPlayerBoard = G.showPlayerOnBot;
+    int n = G.gridN;
+    float cs = G.cellWorld();
+
+    if (wx == WX_NIGHT)       glClearColor(1, 3, 7, 31);
+    else if (wx == WX_SUNSET) glClearColor(6, 4, 6, 31);
+    else if (wx == WX_STORM)  glClearColor(2, 5, 8, 31);
+    else                      glClearColor(1, 6, 12, 31);
+
+    glViewport(0, 0, 255, 191);
+
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    gluPerspective(46.0f, 256.0f / 192.0f, 0.25f, 45.0f);
+
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    float shX = (G.shakeMag > 0.005f) ? (fastSin(G.timeSec * 62.0f) * G.shakeMag) : 0.0f;
+    float shY = (G.shakeMag > 0.005f) ? (fastCos(G.timeSec * 53.0f) * G.shakeMag * 0.7f) : 0.0f;
+    gluLookAt(gCam.eyeX + shX, gCam.eyeY + shY, gCam.eyeZ,
+              gCam.tgtX,       gCam.tgtY,       gCam.tgtZ,
+              0.0f, 1.0f, 0.0f);
+
+    u8 ambR = 255, ambG = 255, ambB = 255;
+    if (wx == WX_NIGHT)       { ambR = 138; ambG = 162; ambB = 215; }
+    else if (wx == WX_SUNSET) { ambR = 255; ambG = 198; ambB = 165; }
+    else if (wx == WX_MIST)   { ambR = 215; ambG = 228; ambB = 238; }
+    else if (wx == WX_STORM)  { ambR = 175; ambG = 195; ambB = 215; }
+    else if (wx == WX_AURORA) { ambR = 170; ambG = 248; ambB = 215; }
+
+    // LAYER 0: Deep 128x128 Biome Seabed
+    GfxId sbId = seabedForRegion(th.region);
+    if (gTexHandle[sbId] >= 0) {
+        drawFlatQuad3D(sbId, 0.0f, -0.36f, 0.0f, 12.6f, 12.6f, 0.0f, 31, 0, ambR, ambG, ambB, false, 0.0f, 0.0f, 4.0f);
+    } else {
+        drawColorFlatQuad3D(0.0f, -0.36f, 0.0f, 12.6f, 12.6f, 31, 0, 8, 52, 86);
+    }
+
+    // LAYER 1: Seabed Props & Crabs
+    for (int i = 0; i < G.propCount; ++i) {
+        float wxp = -BOARD_HALF + G.props[i].x * BOARD_SPAN;
+        float wzp = -BOARD_HALF + G.props[i].y * BOARD_SPAN;
+        drawFlatQuad3D(seabedPropGfx(G.props[i].kind), wxp, -0.31f, wzp, 0.62f, 0.62f, (i & 1) ? 0.6f : -0.4f, 24, 1,
+                       (u8)((ambR * 3) >> 2), (u8)((ambG * 4) / 5), ambB);
+    }
+    for (int i = 0; i < MAX_CRABS; ++i) {
+        if (G.crabs[i].kind < 0) continue;
+        float wxc = -BOARD_HALF + G.crabs[i].x * BOARD_SPAN;
+        float wzc = -BOARD_HALF + G.crabs[i].y * BOARD_SPAN;
+        GfxId cid = (G.crabs[i].kind == 2) ? GFX_WILDLIFE_NAUTILUS : ((G.crabs[i].kind == 1) ? GFX_WILDLIFE_LOBSTER : GFX_WILDLIFE_CRAB);
+        drawFlatQuad3D(cid, wxc, -0.29f, wzc, 0.38f, 0.38f, -G.crabs[i].ang, 25, 1, ambR, ambG, ambB);
+    }
+
+    // LAYER 2: Underwater Fish Schools & 22 Marine Wildlife Species (smooth 360-deg + drop shadows!)
+    int f4 = ((int)(G.timeSec * 5.0f)) & 3;
+    for (int i = 0; i < MAX_SCHOOLS; ++i) {
+        float ang = G.schools[i].ang;
+        for (int m = 0; m < MAX_FISH_PER_SCHOOL; ++m) {
+            float fx = -BOARD_HALF + G.schools[i].x * BOARD_SPAN + ((m - 2) * 0.17f) + fastSin(G.timeSec * 3.0f + m) * 0.06f;
+            float fz = -BOARD_HALF + G.schools[i].y * BOARD_SPAN + ((m & 1) ? 0.14f : -0.14f);
+            GfxId fid = fishGfxFor(G.schools[i].kind, ((f4 + m) & 1) ? 1 : 2);
+            drawFlatQuad3D(fid, fx, -0.20f, fz, 0.30f, 0.16f, -ang, 24, 2, (u8)((ambR * 3) >> 2), ambG, ambB);
+        }
+    }
+    for (int i = 0; i < MAX_MARINE; ++i) {
+        float mx = -BOARD_HALF + G.marine[i].x * BOARD_SPAN;
+        float mz = -BOARD_HALF + G.marine[i].y * BOARD_SPAN;
+        float w = (G.marine[i].species == 0 || G.marine[i].species == 16) ? 1.05f : 0.72f;
+        float h = (G.marine[i].species == 0 || G.marine[i].species == 16) ? 0.56f : 0.42f;
+        GfxId wid = wildlifeGfxFor(G.marine[i].species, (f4 + i) & 3);
+        drawFlatQuad3D(wid, mx + 0.08f, -0.33f, mz + 0.10f, w * 0.92f, h * 0.92f, -G.marine[i].ang, 10, 1, 8, 22, 38);
+        drawFlatQuad3D(wid, mx, -0.15f, mz, w, h, -G.marine[i].ang, 25, 3, (u8)((ambR * 4) / 5), ambG, ambB);
+    }
+
+    if (regionSupportsDolphins(th.region)) {
+        static const GfxId DSWIM[4] = {GFX_WILDLIFE_DOLPHIN_SWIM_0, GFX_WILDLIFE_DOLPHIN_SWIM_1, GFX_WILDLIFE_DOLPHIN_SWIM_2, GFX_WILDLIFE_DOLPHIN_SWIM_3};
+        for (int i = 0; i < MAX_DOLPHINS; ++i) {
+            if (G.dolphins[i].jumpT >= 0.0f) continue;
+            float dx = -BOARD_HALF + G.dolphins[i].x * BOARD_SPAN;
+            float dz = -BOARD_HALF + G.dolphins[i].y * BOARD_SPAN;
+            drawFlatQuad3D(DSWIM[f4], dx + 0.06f, -0.32f, dz + 0.08f, 0.72f, 0.36f, -G.dolphins[i].ang, 10, 1, 8, 22, 38);
+            drawFlatQuad3D(DSWIM[f4], dx, -0.11f, dz, 0.78f, 0.38f, -G.dolphins[i].ang, 26, 3, ambR, ambG, ambB);
+        }
+    }
+
+    // LAYER 3: Translucent Scrolling Ocean Surface + Sunlit Caustics
+    float ox = G.timeSec * 0.09f, oz = G.timeSec * 0.06f;
+    if (gTexHandle[GFX_TEX_OCEAN_DEEP] >= 0) {
+        drawFlatQuad3D(GFX_TEX_OCEAN_DEEP, 0.0f, -0.02f, 0.0f, 12.6f, 12.6f, 0.0f, 15, 4, ambR, ambG, ambB, false, ox, oz, 4.0f);
+    }
+    if ((wx == WX_CLEAR || wx == WX_SUNSET) && gTexHandle[GFX_VFX_SEABED_CAUSTICS] >= 0) {
+        drawFlatQuad3D(GFX_VFX_SEABED_CAUSTICS, 0.0f, -0.01f, 0.0f, 12.6f, 12.6f, 0.0f, 11, 5, ambR, ambG, ambB, false, -ox * 1.3f, oz * 1.2f, 4.5f);
+    }
+
+    // LAYER 4: Tactical Grid Lines + Landmarks + Patrol Vessel + Warships + Markers
+    u8 grR = isPlayerBoard ? 80 : 120, grG = isPlayerBoard ? 205 : 228, grB = 255;
+    for (int i = 0; i <= n; ++i) {
+        float pos = -BOARD_HALF + i * cs;
+        drawColorFlatQuad3D(pos, 0.005f, 0.0f, 0.022f, BOARD_SPAN, 12, 6, grR, grG, grB);
+        drawColorFlatQuad3D(0.0f, 0.005f, pos, BOARD_SPAN, 0.022f, 12, 6, grR, grG, grB);
+    }
+    drawOutlineBox3D(-BOARD_HALF, -BOARD_HALF, BOARD_HALF, BOARD_HALF, 0.008f, 0.045f, 6, grR, grG, grB);
+
+    drawFlatQuad3D(landmarkForTheater(th, 0), -BOARD_HALF - 0.52f, 0.04f, -BOARD_HALF - 0.40f, 1.55f, 1.55f, 0.0f, 30, 7, ambR, ambG, ambB);
+    drawFlatQuad3D(landmarkForTheater(th, 1),  BOARD_HALF + 0.50f, 0.04f,  BOARD_HALF + 0.35f, 1.45f, 1.45f, 0.0f, 30, 7, ambR, ambG, ambB, true);
+    static const GfxId VESSELS[5] = {GFX_OBJ_RHIB_PATROL, GFX_OBJ_ARCTIC_ICEBREAKER, GFX_OBJ_TROPICAL_CATAMARAN, GFX_OBJ_CARGO_TANKER, GFX_OBJ_SAILING_SCHOONER};
+    float vwx = -BOARD_HALF + G.vessel.x * BOARD_SPAN;
+    float vwz = -BOARD_HALF + G.vessel.y * BOARD_SPAN;
+    drawFlatQuad3D(GFX_VFX_SHIP_WAKE, vwx - fastCos(G.vessel.ang) * 0.32f, 0.015f, vwz - fastSin(G.vessel.ang) * 0.32f, 0.85f, 0.35f, -G.vessel.ang, 15, 6, 235, 250, 255);
+    drawFlatQuad3D(VESSELS[G.vessel.kind % 5], vwx, 0.04f, vwz, 0.88f, 0.44f, -G.vessel.ang, 31, 0, ambR, ambG, ambB);
+
+    const Ship* ships = isPlayerBoard ? G.playerShips : G.enemyShips;
+    int sCnt = isPlayerBoard ? G.playerShipCount : G.enemyShipCount;
+    const uint8_t (*board)[MAX_GRID] = isPlayerBoard ? G.playerHits : G.enemyFog;
+
+    for (int i = 0; i < sCnt; ++i) {
+        bool sunk = G.isShipSunk(ships[i], board);
+        if (isPlayerBoard || sunk || G.status != 0) {
+            float scx = G.gridToWorldX(ships[i].c0 + (ships[i].horiz ? ships[i].len * 0.5f : 0.5f));
+            float scz = G.gridToWorldZ(ships[i].r0 + (ships[i].horiz ? 0.5f : ships[i].len * 0.5f));
+            float sw  = ships[i].len * cs * 0.94f;
+            float sh  = cs * 0.86f;
+            float rot = ships[i].horiz ? 0.0f : -1.570796f;
+            float bob = fastSin(G.timeSec * 2.2f + i * 1.4f) * 0.015f;
+
+            if (sunk) {
+                drawFlatQuad3D(GFX_VFX_OIL_SLICK, scx, 0.012f, scz, sw * 1.15f, sh * 1.45f, rot, 18, 6, 220, 220, 235);
+            } else {
+                drawFlatQuad3D(GFX_VFX_SHIP_WAKE, scx, 0.014f, scz, sw * 1.08f, sh * 1.30f, rot, 14, 6, 225, 245, 255);
+            }
+            drawColorFlatQuad3D(scx + 0.05f, 0.018f, scz + 0.06f, ships[i].horiz ? sw * 0.92f : sh * 0.92f,
+                                ships[i].horiz ? sh * 0.82f : sw * 0.82f, 11, 6, 4, 14, 26);
+
+            GfxId sid = shipGfxFor(ships[i].cls, !isPlayerBoard, sunk ? 1 : 0);
+            u8 sr = sunk ? (u8)((ambR * 3) >> 2) : ambR;
+            u8 sg = sunk ? (u8)((ambG * 3) >> 2) : ambG;
+            u8 sb = sunk ? (u8)((ambB * 4) / 5)  : ambB;
+            float shipY = sunk ? (0.025f - ships[i].sinkAnim * 0.06f) : (0.055f + bob);
+            if (gTexHandle[sid] >= 0) {
+                drawFlatQuad3D(sid, scx, shipY, scz, sw, sh, rot, 31, 0, sr, sg, sb);
+            } else {
+                drawColorFlatQuad3D(scx, shipY, scz, ships[i].horiz ? sw : sh, ships[i].horiz ? sh : sw,
+                                    31, 0, isPlayerBoard ? 120 : 200, isPlayerBoard ? 160 : 72, isPlayerBoard ? 195 : 78);
+            }
+            if (sunk && ships[i].sinkAnim > 0.55f) {
+                drawFlatQuad3D(GFX_OBJ_LIFEBOAT, scx + 0.25f, 0.05f, scz + 0.25f, 0.34f, 0.28f, 0.3f, 28, 8, ambR, ambG, ambB);
+            }
+        }
+    }
+
+    if (!isPlayerBoard) {
+        for (int i = 0; i < G.featureCount; ++i) {
+            if (G.features[i].triggered) continue;
+            if (!G.features[i].revealed && G.status == 0) continue;
+            float fx = G.gridToWorldX(G.features[i].c + 0.5f);
+            float fz = G.gridToWorldZ(G.features[i].r + 0.5f);
+            drawFlatQuad3D(G.features[i].kind == 0 ? GFX_OBJ_SEA_MINE : GFX_OBJ_SUPPLY_CRATE,
+                           fx, 0.06f, fz, cs * 0.78f, cs * 0.78f, 0.0f, 30, 8, ambR, ambG, ambB);
+        }
+    }
+
+    static const GfxId FIRE4[4] = {GFX_VFX_FIRE_0, GFX_VFX_FIRE_2, GFX_VFX_FIRE_4, GFX_VFX_FIRE_6};
+    int fireIdx = ((int)(G.timeSec * 10.0f)) & 3;
+    for (int r = 0; r < n; ++r) {
+        for (int c = 0; c < n; ++c) {
+            uint8_t st = board[r][c];
+            if (st == 0) continue;
+            float cx = G.gridToWorldX(c + 0.5f);
+            float cz = G.gridToWorldZ(r + 0.5f);
+            if (st == 1) {
+                if (gTexHandle[GFX_VFX_MISS_RING] >= 0) {
+                    drawFlatQuad3D(GFX_VFX_MISS_RING, cx, 0.025f, cz, cs * 0.72f, cs * 0.72f, 0.0f, 24, 7, 220, 248, 255);
+                } else {
+                    drawColorFlatQuad3D(cx, 0.025f, cz, cs * 0.34f, cs * 0.34f, 22, 7, 190, 238, 255);
+                }
+            } else if (st == 2) {
+                bool submerged = false;
+                for (int s = 0; s < sCnt; ++s)
+                    if (G.shipContains(ships[s], c, r) && G.isShipSunk(ships[s], board) && ships[s].sinkAnim > 0.78f) submerged = true;
+                if (!submerged) {
+                    drawTiltedQuad3D(FIRE4[(fireIdx + c + r) & 3], cx, 0.24f, cz, cs * 0.85f, cs * 0.92f,
+                                     gCam.mode25D ? -38.0f : -75.0f, 0.0f, 0.0f, 28, 9, 255, 245, 220);
+                } else {
+                    drawFlatQuad3D(GFX_VFX_BUBBLE_CLUSTER, cx, 0.03f, cz, cs * 0.62f, cs * 0.62f, 0.0f, 18, 7, 200, 245, 255);
+                }
+            } else if (st == 3) {
+                drawOutlineBox3D(cx - cs * 0.44f, cz - cs * 0.44f, cx + cs * 0.44f, cz + cs * 0.44f,
+                                 0.035f, 0.035f, 8, isPlayerBoard ? 255 : 46, isPlayerBoard ? 70 : 245, isPlayerBoard ? 90 : 175);
+                drawFlatQuad3D(isPlayerBoard ? GFX_ENEMY_SONAR_BUOY : GFX_OBJ_SONAR_BUOY,
+                               cx, 0.055f, cz, cs * 0.65f, cs * 0.65f, 0.0f, 28, 8, 255, 255, 255);
+            }
+        }
+    }
+
+    // LAYER 5: HD 64x64 JUMPING DOLPHINS leaping in 3D space!
+    if (regionSupportsDolphins(th.region)) {
+        static const GfxId DJUMP[8] = {GFX_ANIM_DOLPHIN_0,GFX_ANIM_DOLPHIN_1,GFX_ANIM_DOLPHIN_2,GFX_ANIM_DOLPHIN_3,GFX_ANIM_DOLPHIN_4,GFX_ANIM_DOLPHIN_5,GFX_ANIM_DOLPHIN_6,GFX_ANIM_DOLPHIN_7};
+        for (int i = 0; i < MAX_DOLPHINS; ++i) {
+            if (G.dolphins[i].jumpT < 0.0f) continue;
+            float jt = G.dolphins[i].jumpT;
+            float dx = -BOARD_HALF + G.dolphins[i].x * BOARD_SPAN;
+            float dz = -BOARD_HALF + G.dolphins[i].y * BOARD_SPAN;
+            float liftY = fastSin(jt * 3.14159f) * 0.92f + 0.16f;
+            int jf = (int)(jt * 7.99f) & 7;
+            bool flip = (fastCos(G.dolphins[i].ang) < 0.0f);
+            drawColorFlatQuad3D(dx, 0.022f, dz, 0.55f * (1.0f - liftY * 0.35f), 0.26f * (1.0f - liftY * 0.35f), 11, 6, 4, 16, 30);
+            drawTiltedQuad3D(DJUMP[jf], dx, liftY, dz, 1.05f, 0.88f, gCam.mode25D ? -34.0f : -68.0f, 0.0f, 0.0f, 30, 10, ambR, ambG, ambB, flip);
+        }
+    }
+
+    // LAYER 6: 3D Projectiles & HD VFX
+    for (int i = 0; i < MAX_MISSILES; ++i) {
+        if (!G.missiles[i].active || G.missiles[i].enemy != isPlayerBoard) continue;
+        const Missile& m = G.missiles[i];
+        float p = m.prog;
+        float mx = G.gridToWorldX(lerpf(m.sx, m.tx, p));
+        float mz = G.gridToWorldZ(lerpf(m.sy, m.ty, p));
+        float my = fastSin(p * 3.14159f) * 2.25f + 0.16f;
+        drawColorFlatQuad3D(mx, 0.025f, mz, 0.28f, 0.28f, 12, 6, 6, 14, 24);
+
+        float vx = G.gridToWorldX(m.tx) - G.gridToWorldX(m.sx);
+        float vz = G.gridToWorldZ(m.ty) - G.gridToWorldZ(m.sy);
+        float vy = fastCos(p * 3.14159f) * 2.25f * 3.14159f;
+        float horizLen = sqrtf(vx * vx + vz * vz);
+        if (horizLen < 0.01f) horizLen = 0.01f;
+        float yawDeg = -atan2f(vz, vx) * 57.29578f;
+        float pitchRoll = atan2f(vy, horizLen) * 57.29578f;
+
+        bool diving = (p > 0.56f);
+        int anim = (((int)(G.timeSec * 18.0f)) + i) & 1;
+        GfxId mid = m.enemy
+            ? (diving ? GFX_ENEMY_CRUISE_MISSILE_DIVE_0 : GFX_ENEMY_CRUISE_MISSILE_0)
+            : (m.salvo ? (diving ? GFX_PROJ_SALVO_ROCKET_DIVE_0 : GFX_PROJ_SALVO_ROCKET_0)
+                       : (diving ? (anim ? GFX_PROJ_CRUISE_MISSILE_DIVE_2 : GFX_PROJ_CRUISE_MISSILE_DIVE_0)
+                                 : (anim ? GFX_PROJ_CRUISE_MISSILE_1 : GFX_PROJ_CRUISE_MISSILE_0)));
+        GfxId flm = anim ? GFX_VFX_MISSILE_FLAME_2 : GFX_VFX_MISSILE_FLAME_0;
+
+        float mScale = (gCam.mode == CAM_MISSILE_FOLLOW) ? 1.25f : 0.95f;
+        float nx = vx / horizLen, nz = vz / horizLen;
+        float back = 0.44f * mScale;
+        drawTiltedQuad3D(flm, mx - nx * back, my - (vy / (horizLen + 2.5f)) * 0.22f, mz - nz * back,
+                         0.62f * mScale, 0.34f * mScale, -22.0f, yawDeg, pitchRoll, 28, 11, 255, 235, 190);
+        drawTiltedQuad3D(mid, mx, my, mz, 0.85f * mScale, 0.44f * mScale, -22.0f, yawDeg, pitchRoll, 30, 12, 255, 255, 255);
+    }
+
+    for (int i = 0; i < MAX_TORPS; ++i) {
+        if (!G.torps[i].active || G.torps[i].enemy != isPlayerBoard) continue;
+        float tx = G.gridToWorldX(G.torps[i].col + 0.5f);
+        float tz = G.gridToWorldZ(G.torps[i].gy);
+        drawFlatQuad3D(GFX_VFX_TORPEDO_WAKE, tx, 0.025f, tz + (G.torps[i].enemy ? -0.45f : 0.45f), 0.36f, 0.85f, 0.0f, 20, 7, 210, 245, 255);
+        drawFlatQuad3D(G.torps[i].enemy ? GFX_ENEMY_TORPEDO : GFX_PROJ_TORPEDO, tx, 0.045f, tz, 0.65f, 0.28f,
+                       G.torps[i].enemy ? -1.5708f : 1.5708f, 30, 11, 255, 255, 255);
+    }
+
+    for (int i = 0; i < MAX_JETS; ++i) {
+        if (!G.jets[i].active || G.jets[i].enemy != isPlayerBoard) continue;
+        float jx = G.jets[i].enemy ? ((n + 1.5f) - G.jets[i].prog * (n + 3.0f)) : (-1.5f + G.jets[i].prog * (n + 3.0f));
+        float wxj = G.gridToWorldX(jx);
+        float wzj = G.gridToWorldZ(G.jets[i].row + 0.5f);
+        drawFlatQuad3D(GFX_VFX_JET_CONTRAIL, wxj + (G.jets[i].enemy ? 0.85f : -0.85f), 1.32f, wzj, 1.35f, 0.42f, 0.0f, 18, 13, 240, 250, 255, G.jets[i].enemy);
+        drawFlatQuad3D(G.jets[i].enemy ? GFX_ENEMY_JET : GFX_VFX_FIGHTER_JET, wxj, 1.38f, wzj, 1.30f, 1.10f, 0.0f, 30, 14, 255, 255, 255, G.jets[i].enemy);
+    }
+
+    if (G.sat.active && G.sat.enemy == isPlayerBoard) {
+        float beamZ = -BOARD_HALF + G.sat.prog * BOARD_SPAN;
+        drawColorFlatQuad3D(0.0f, 0.08f, beamZ, BOARD_SPAN, 0.24f, 16, 12, G.sat.enemy ? 255 : 175, G.sat.enemy ? 70 : 120, G.sat.enemy ? 96 : 255);
+        drawColorFlatQuad3D(0.0f, 0.09f, beamZ, BOARD_SPAN, 0.05f, 31, 0, 245, 235, 255);
+        drawFlatQuad3D(G.sat.enemy ? GFX_ENEMY_SATELLITE : GFX_OBJ_SATELLITE, 0.0f, 1.65f, beamZ, 1.35f, 0.72f, 0.0f, 30, 14, 255, 255, 255);
+    }
+
+    static const GfxId EXP8[8] = {GFX_VFX_EXP_0,GFX_VFX_EXP_1,GFX_VFX_EXP_2,GFX_VFX_EXP_3,GFX_VFX_EXP_4,GFX_VFX_EXP_5,GFX_VFX_EXP_6,GFX_VFX_EXP_7};
+    static const GfxId SPL4[4] = {GFX_VFX_SPLASH_0,GFX_VFX_SPLASH_2,GFX_VFX_SPLASH_4,GFX_VFX_SPLASH_6};
+    static const GfxId LNC4[4] = {GFX_VFX_MISSILE_LAUNCH_0,GFX_VFX_MISSILE_LAUNCH_1,GFX_VFX_MISSILE_LAUNCH_2,GFX_VFX_MISSILE_LAUNCH_3};
+    for (int i = 0; i < MAX_FX; ++i) {
+        if (!G.fx[i].active || G.fx[i].onPlayer != isPlayerBoard) continue;
+        float fxX = G.gridToWorldX(G.fx[i].gx);
+        float fxZ = G.gridToWorldZ(G.fx[i].gy);
+        float p = G.fx[i].prog;
+        int a = (int)((1.0f - p * 0.55f) * 30.0f);
+        if (a < 4) a = 4;
+        if (G.fx[i].kind == 0) {
+            int fIdx = (int)(p * 7.99f) & 7;
+            float sz = cs * 1.45f * G.fx[i].scale * (0.75f + p * 0.55f);
+            drawTiltedQuad3D(EXP8[fIdx], fxX, G.fx[i].yH + p * 0.38f, fxZ, sz, sz, gCam.mode25D ? -36.0f : -75.0f, 0.0f, 0.0f, a, 13, 255, 245, 225);
+        } else if (G.fx[i].kind == 1) {
+            int fIdx = (int)(p * 3.99f) & 3;
+            float sz = cs * 1.25f * G.fx[i].scale * (0.72f + p * 0.45f);
+            drawTiltedQuad3D(SPL4[fIdx], fxX, G.fx[i].yH + p * 0.22f, fxZ, sz, sz, gCam.mode25D ? -38.0f : -75.0f, 0.0f, 0.0f, a, 13, 230, 250, 255);
+        } else if (G.fx[i].kind == 2) {
+            float sz = cs * (0.8f + p * 3.4f) * G.fx[i].scale;
+            drawFlatQuad3D(GFX_VFX_SHOCKWAVE_RING, fxX, 0.06f, fxZ, sz, sz, 0.0f, (int)((1.0f - p) * 28.0f), 11,
+                           G.fx[i].enemyTint ? 255 : 46, G.fx[i].enemyTint ? 75 : 245, G.fx[i].enemyTint ? 95 : 185);
+        } else if (G.fx[i].kind == 3) {
+            int fIdx = (int)(p * 3.99f) & 3;
+            drawTiltedQuad3D(LNC4[fIdx], fxX, G.fx[i].yH, fxZ, 0.88f, 0.88f, -35.0f, 0.0f, 0.0f, a, 12, 255, 240, 210);
+        } else if (G.fx[i].kind == 4) {
+            float sz = cs * (0.65f + p * 2.4f) * G.fx[i].scale;
+            drawFlatQuad3D(GFX_VFX_SHOCKWAVE_RING, fxX, 0.055f, fxZ, sz, sz, p * 1.4f, (int)((1.0f - p) * 26.0f), 11,
+                           255, G.fx[i].enemyTint ? 110 : 225, G.fx[i].enemyTint ? 110 : 165);
+        } else if (G.fx[i].kind == 5) {
+            float sz = (0.28f + p * 0.42f) * G.fx[i].scale;
+            drawTiltedQuad3D((i & 1) ? GFX_VFX_MISSILE_SMOKE_1 : GFX_VFX_MISSILE_SMOKE_0,
+                             fxX, G.fx[i].yH, fxZ, sz, sz, -35.0f, 0.0f, 0.0f, (int)((1.0f - p) * 20.0f), 10, 225, 232, 240);
+        }
+    }
+
+    // LAYER 7: Helicopter, Birds, Clouds, Snow & Lightning
+    float hx = -BOARD_HALF + G.heli.x * BOARD_SPAN;
+    float hz = -BOARD_HALF + G.heli.y * BOARD_SPAN;
+    drawFlatQuad3D(GFX_OBJ_HELI_BODY, hx, 1.30f, hz, 0.72f, 0.52f, -G.heli.ang, 30, 14, ambR, ambG, ambB);
+    drawFlatQuad3D(GFX_OBJ_HELI_ROTOR, hx, 1.36f, hz, 0.78f, 0.78f, G.timeSec * 22.0f, 20, 15, 220, 235, 245);
+
+    static const GfxId GULL4[4]   = {GFX_ANIM_SEAGULL_0,GFX_ANIM_SEAGULL_2,GFX_ANIM_SEAGULL_4,GFX_ANIM_SEAGULL_6};
+    static const GfxId PARROT4[4] = {GFX_ANIM_PARROT_0,GFX_ANIM_PARROT_2,GFX_ANIM_PARROT_4,GFX_ANIM_PARROT_6};
+    static const GfxId ALBAT4[4]  = {GFX_ANIM_ALBATROSS_0,GFX_ANIM_ALBATROSS_1,GFX_ANIM_ALBATROSS_2,GFX_ANIM_ALBATROSS_3};
+    for (int i = 0; i < MAX_BIRDS; ++i) {
+        float bx = -BOARD_HALF + G.birds[i].x * BOARD_SPAN;
+        float bz = -BOARD_HALF + G.birds[i].y * BOARD_SPAN;
+        int wf = ((int)G.birds[i].wing) & 3;
+        GfxId bid = (G.birds[i].kind == 1) ? PARROT4[wf] : ((G.birds[i].kind == 3) ? ALBAT4[wf] : GULL4[wf]);
+        drawFlatQuad3D(bid, bx, 1.48f, bz, 0.54f, 0.44f, -G.birds[i].ang, 29, 14, ambR, ambG, ambB);
+    }
+
+    for (int i = 0; i < MAX_CLOUDS; ++i) {
+        float cx = -5.5f + G.clouds[i].x * 11.0f;
+        float cz = -4.2f + G.clouds[i].y * 8.4f;
+        drawFlatQuad3D(G.clouds[i].kind ? GFX_ENV_CLOUD_1 : GFX_ENV_CLOUD_0,
+                       cx, 1.95f, cz, 2.3f * G.clouds[i].sc, 1.15f * G.clouds[i].sc, 0.0f, 12, 16, ambR, ambG, ambB);
+    }
+
+    if (wx == WX_SNOW) {
+        for (int i = 0; i < 18; ++i) {
+            float sx = -BOARD_HALF + G.drops[i].x * BOARD_SPAN;
+            float sz = -BOARD_HALF + G.drops[i].y * BOARD_SPAN;
+            drawFlatQuad3D(GFX_VFX_SNOWFLAKE_0, sx, 1.55f, sz, 0.22f, 0.22f, G.timeSec + i, 22, 16, 235, 245, 255);
+        }
+    }
+    if (G.lightningFlash > 0.05f) {
+        drawTiltedQuad3D(GFX_VFX_LIGHTNING_BOLT, 0.0f, 1.55f, -1.2f, 1.2f, 2.6f, -20.0f, 0.0f, 0.0f, (int)(G.lightningFlash * 30.0f), 17, 235, 248, 255);
+    }
+
+    if (G.status == 0 && gCam.mode == CAM_TACTICAL) {
+        float rx0 = G.gridToWorldX((float)G.cursorC), rz0 = G.gridToWorldZ((float)G.cursorR);
+        float rx1 = rx0 + cs, rz1 = rz0 + cs;
+        u8 rr = 255, rg = 230, rb = 75;
+        if (G.activeWeapon == W_SONAR) {
+            rr = 46; rg = 245; rb = 175;
+            drawOutlineBox3D(rx0 - cs, rz0 - cs, rx1 + cs, rz1 + cs, 0.05f, 0.045f, 18, rr, rg, rb);
+        } else if (G.activeWeapon == W_TORPEDO) {
+            rr = 56; rg = 200; rb = 255;
+            drawColorFlatQuad3D(rx0 + cs * 0.5f, 0.04f, 0.0f, cs, BOARD_SPAN, 9, 17, rr, rg, rb);
+        } else if (G.activeWeapon == W_JETS) {
+            rr = 255; rg = 175; rb = 64;
+            drawColorFlatQuad3D(0.0f, 0.04f, rz0 + cs * 0.5f, BOARD_SPAN, cs, 9, 17, rr, rg, rb);
+        } else if (G.activeWeapon == W_SALVO) {
+            rr = 255; rg = 86; rb = 134;
+            drawColorFlatQuad3D(rx0 + cs * 0.5f, 0.04f, rz0 + cs * 0.5f, cs * 3.0f, cs, 9, 17, rr, rg, rb);
+            drawColorFlatQuad3D(rx0 + cs * 0.5f, 0.04f, rz0 + cs * 0.5f, cs, cs * 3.0f, 9, 17, rr, rg, rb);
+        }
+        drawOutlineBox3D(rx0 + 0.03f, rz0 + 0.03f, rx1 - 0.03f, rz1 - 0.03f, 0.06f, 0.055f, 18, rr, rg, rb);
+    }
+
+    // LAYER 8: 3D ORTHOGRAPHIC HUD OVERLAY (z in [+2.4 .. +3.5] -> ALWAYS strictly in front!)
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0.0f, 4.0f, 3.0f, 0.0f, -4.0f, 4.0f);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+
+    if (gCam.letterbox > 0.02f) {
+        float barH = 17.0f * gCam.letterbox;
+        hudRect(0.0f, 0.0f, 256.0f, barH, 4, 8, 14, 31, 23, 2.80f);
+        hudRect(0.0f, 168.0f - barH, 256.0f, barH, 4, 8, 14, 31, 23, 2.80f);
+        if (gCam.mode == CAM_IMPACT_SLOWMO || gCam.timeScale < 0.5f) {
+            hudText(6.0f, 5.0f, "BULLET-TIME SLOW-MO!", 255, 210, 75, 1.0f, 2.95f);
+        } else {
+            hudText(6.0f, 5.0f, "MISSILE FOLLOW-CAM", 110, 235, 255, 1.0f, 2.95f);
+        }
+        hudText(186.0f, 5.0f, "B:SKIP", 210, 225, 240, 1.0f, 2.95f);
+    } else {
+        hudRect(3.0f, 3.0f, 54.0f, 13.0f, 8, 20, 34, 24, 20, 2.40f);
+        hudBorder(3.0f, 3.0f, 54.0f, 13.0f, 48, 110, 155, 2.45f);
+        if (G.showPlayerOnBot) hudText(7.0f, 7.0f, "MY FLEET", 80, 245, 180, 1.0f, 2.55f);
+        else if (!G.playerTurn || G.hasActiveProjectiles()) hudText(7.0f, 7.0f, "WAIT...", 255, 95, 110, 1.0f, 2.55f);
+        else hudText(7.0f, 7.0f, "ATTACK!", 255, 220, 85, 1.0f, 2.55f);
+
+        if (G.showPlayerOnBot && G.shotsFired == 0) {
+            hudRect(3.0f, 18.0f, 54.0f, 11.0f, 12, 32, 48, 22, 20, 2.40f);
+            hudText(7.0f, 21.0f, "TAP:ROT", 255, 225, 110, 1.0f, 2.55f);
+        }
+
+        // DEDICATED ZOOM IN (Z+) & ZOOM OUT (Z-) + 2.5D/TOP BUTTONS
+        bool canIn  = (gCam.targetZoom < 2.75f);
+        bool canOut = (gCam.targetZoom > 1.05f);
+
+        hudRect(225.0f, 4.0f, 28.0f, 20.0f, canIn ? 18 : 10, canIn ? 54 : 18, canIn ? 86 : 28, 26, 20, 2.40f);
+        hudBorder(225.0f, 4.0f, 28.0f, 20.0f, canIn ? 90 : 40, canIn ? 225 : 60, canIn ? 255 : 80, 2.45f);
+        hudText(231.0f, 11.0f, "Z+", canIn ? 140 : 90, canIn ? 245 : 105, 255, 1.0f, 2.55f);
+
+        hudRect(225.0f, 27.0f, 28.0f, 20.0f, canOut ? 18 : 10, canOut ? 54 : 18, canOut ? 86 : 28, 26, 20, 2.40f);
+        hudBorder(225.0f, 27.0f, 28.0f, 20.0f, canOut ? 90 : 40, canOut ? 225 : 60, canOut ? 255 : 80, 2.45f);
+        hudText(231.0f, 34.0f, "Z-", canOut ? 140 : 90, canOut ? 245 : 105, 255, 1.0f, 2.55f);
+
+        hudRect(225.0f, 50.0f, 28.0f, 18.0f, 16, 38, 60, 26, 20, 2.40f);
+        hudBorder(225.0f, 50.0f, 28.0f, 18.0f, 255, 205, 85, 2.45f);
+        hudText(228.0f, 56.0f, gCam.mode25D ? "2.5D" : "TOP", 255, 225, 110, 1.0f, 2.55f);
+
+        char zBuf[12];
+        int z10 = (int)(gCam.zoom * 10.0f + 0.5f);
+        std::snprintf(zBuf, sizeof(zBuf), "%d.%dX", z10 / 10, z10 % 10);
+        hudRect(225.0f, 70.0f, 28.0f, 12.0f, 8, 18, 30, 24, 20, 2.40f);
+        hudText(228.0f, 73.0f, zBuf, gCam.zoom > 1.08f ? 80 : 175, gCam.zoom > 1.08f ? 245 : 210, gCam.zoom > 1.08f ? 175 : 235, 1.0f, 2.55f);
+    }
+
+    hudRect(0.0f, 168.0f, 256.0f, 24.0f, 8, 20, 34, 31, 24, 3.00f);
+    hudRect(0.0f, 168.0f, 256.0f, 1.0f, 55, 125, 175, 31, 24, 3.05f);
+
+    const char* labels[7] = {"CAN", "SNR", "TRP", "SLV", "JET", "SAT", "FLT"};
+    const char* lockTag[6] = {"", "S50", "S54", "S58", "S62", "S66"};
+    const u8 cr[7] = {90,  46,  56, 255, 255, 192, 148};
+    const u8 cg[7] = {195, 230, 189,  92, 196, 132, 196};
+    const u8 cb[7] = {255, 166, 248, 138,  64, 252, 230};
+
+    for (int i = 0; i < 7; ++i) {
+        float bx = 3.0f + i * 36.0f;
+        bool unlocked = (i == 0 || i == 6) || G.weaponUnlocked(i);
+        bool sel = (i < 6 && G.activeWeapon == i) || (i == 6 && G.showPlayerOnBot);
+        bool avail = (i == 0 || i == 6) || (unlocked && G.charges[i] > 0);
+        hudRect(bx, 170.0f, 35.0f, 20.0f,
+                sel ? 24 : (avail ? 14 : 10),
+                sel ? 72 : (avail ? 34 : 15),
+                sel ? 108 : (avail ? 54 : 22), 31, 25, 3.10f);
+        hudBorder(bx, 170.0f, 35.0f, 20.0f,
+                  sel ? cr[i] : (avail ? 44 : 26),
+                  sel ? cg[i] : (avail ? 88 : 34),
+                  sel ? cb[i] : (avail ? 122 : 44), 3.15f);
+        hudText(bx + 5.0f, 173.0f, labels[i], avail ? cr[i] : 80, avail ? cg[i] : 90, avail ? cb[i] : 100, 1.0f, 3.22f);
+        if (i >= 1 && i <= 5) {
+            if (!unlocked) {
+                hudText(bx + 7.0f, 181.0f, lockTag[i], 98, 108, 122, 1.0f, 3.22f);
+            } else {
+                char q[8]; std::snprintf(q, sizeof(q), "X%d", G.charges[i]);
+                hudText(bx + 11.0f, 181.0f, q, avail ? 245 : 78, avail ? 250 : 88, avail ? 255 : 98, 1.0f, 3.22f);
+            }
+        } else if (i == 0) {
+            hudText(bx + 9.0f, 181.0f, "INF", 210, 240, 255, 1.0f, 3.22f);
+        } else {
+            hudText(bx + 5.0f, 181.0f, G.showPlayerOnBot ? "FOE" : "YOU", 210, 240, 255, 1.0f, 3.22f);
+        }
+    }
+
+    if (G.status != 0) {
+        hudRect(24.0f, 56.0f, 208.0f, 52.0f, 8, 22, 38, 29, 26, 3.35f);
+        hudBorder(24.0f, 56.0f, 208.0f, 52.0f, 255, G.status == 1 ? 220 : 80, G.status == 1 ? 80 : 95, 3.40f);
+        hudText(48.0f, 68.0f, G.status == 1 ? "SECTOR CLEARED!" : "FLEET DESTROYED!",
+                255, G.status == 1 ? 230 : 100, G.status == 1 ? 90 : 110, 1.8f, 3.48f);
+        const char* hint = (G.statusLockFrames > 0) ? "STAND BY..." : (G.status == 1 ? "TAP OR PRESS A: NEXT STAGE" : "TAP OR PRESS A: RETRY");
+        hudText((G.statusLockFrames > 0) ? 102.0f : 44.0f, 92.0f, hint, 225, 245, 255, 1.0f, 3.48f);
+    }
+}
+
+// =========================================================================
+// TOP SCREEN 2D TACTICAL COMMAND CENTER (Sub Engine on VRAM_C @ 30-60 FPS)
+// =========================================================================
+static void drawMiniBoardTop(int bx, int by, int bw, int bh, bool isPlayerBoard) {
     int n = G.gridN;
     int cell = (bw < bh ? bw : bh) / n;
     int span = cell * n;
     int gx0 = bx + (bw - span) / 2;
     int gy0 = by + (bh - span) / 2;
-    if (G.shakeMag > 0.2f) {
-        gx0 += (int)(fastSin(G.timeSec * 55.0f) * G.shakeMag);
-        gy0 += (int)(fastCos(G.timeSec * 47.0f) * G.shakeMag);
+
+    fillRect(fbTop, bx, by, bw, bh, isPlayerBoard ? rgb8(7, 42, 72) : rgb8(10, 34, 62));
+    int waveOff = ((int)(G.timeSec * 14.0f)) & 15;
+    for (int wy = by + waveOff; wy < by + bh; wy += 16) {
+        fillRectA(fbTop, bx + 2, wy, bw - 4, 1, rgb8(32, 95, 138), 10);
     }
 
-    int ox = (int)(G.timeSec * 12.0f), oy = (int)(G.timeSec * 8.0f);
-    int cxOff = (int)(G.timeSec * 16.0f), cyOff = (int)(G.timeSec * 11.0f);
-    updateWaterTile(th.region, wx, ox, oy, cxOff, cyOff);
-
-    if (gWaterTileValid) {
-        for (int y = by; y < by + bh; ++y) {
-            u16* dst = fb + y * SCR_W + bx;
-            const u16* tileRow = gWaterTile + ((y & 63) << 6);
-            int rem = bw;
-            int tx = bx & 63;
-            while (rem > 0) {
-                int chunk = 64 - tx;
-                if (chunk > rem) chunk = rem;
-                std::memcpy(dst, tileRow + tx, (size_t)chunk * 2u);
-                dst += chunk;
-                rem -= chunk;
-                tx = 0;
-            }
-        }
-    } else {
-        fillRect(fb, bx, by, bw, bh, rgb8(8, 68, 108));
-    }
-
-    for (int i = 0; i < G.propCount; ++i) {
-        int px = bx + (int)(G.props[i].x * bw), py = by + (int)(G.props[i].y * bh);
-        blitGfx(fb, seabedPropGfx(G.props[i].kind), px - 8, py - 8, 16, 16, false, (i & 1) != 0, 20, bx, by, bx + bw, by + bh);
-    }
-    for (int i = 0; i < MAX_CRABS; ++i) {
-        if (G.crabs[i].kind < 0) continue;
-        int px = bx + (int)(G.crabs[i].x * bw), py = by + (int)(G.crabs[i].y * bh);
-        GfxId cid = (G.crabs[i].kind == 2) ? GFX_WILDLIFE_NAUTILUS : ((G.crabs[i].kind == 1) ? GFX_WILDLIFE_LOBSTER : GFX_WILDLIFE_CRAB);
-        blitGfx(fb, cid, px - 5, py - 5, 10, 10, false, fastCos(G.crabs[i].ang) < 0.0f, 22, bx, by, bx + bw, by + bh);
-    }
-
-    int f4 = ((int)(G.timeSec * 5.0f)) & 3;
-    for (int i = 0; i < MAX_SCHOOLS; ++i) {
-        bool flip = (fastCos(G.schools[i].ang) < 0.0f);
-        for (int m = 0; m < MAX_FISH_PER_SCHOOL; ++m) {
-            int fx = bx + (int)(G.schools[i].x * bw) + ((m - 2) * 5) + (int)(fastSin(G.timeSec * 3.0f + m) * 2.0f);
-            int fy = by + (int)(G.schools[i].y * bh) + (((m & 1) ? 4 : -4));
-            blitGfx(fb, fishGfxFor(G.schools[i].kind, (f4 + m) & 3), fx - 4, fy - 3, 8, 6, false, flip, 22, bx, by, bx + bw, by + bh);
-        }
-    }
-    for (int i = 0; i < MAX_MARINE; ++i) {
-        int mx = bx + (int)(G.marine[i].x * bw), my = by + (int)(G.marine[i].y * bh);
-        bool flip = (fastCos(G.marine[i].ang) < 0.0f);
-        int szW = (G.marine[i].species == 0) ? 24 : 16;
-        int szH = (G.marine[i].species == 0) ? 14 : 11;
-        blitGfx(fb, wildlifeGfxFor(G.marine[i].species, (f4 + i) & 3), mx - szW / 2, my - szH / 2, szW, szH, false, flip, 22, bx, by, bx + bw, by + bh);
-    }
-    if (regionSupportsDolphins(th.region)) {
-        for (int i = 0; i < MAX_DOLPHINS; ++i) {
-            int dx = bx + (int)(G.dolphins[i].x * bw), dy = by + (int)(G.dolphins[i].y * bh);
-            bool flip = (fastCos(G.dolphins[i].ang) < 0.0f);
-            if (G.dolphins[i].jumpT < 0.0f) {
-                static const GfxId DSWIM[4] = {GFX_WILDLIFE_DOLPHIN_SWIM_0, GFX_WILDLIFE_DOLPHIN_SWIM_1, GFX_WILDLIFE_DOLPHIN_SWIM_2, GFX_WILDLIFE_DOLPHIN_SWIM_3};
-                blitGfx(fb, DSWIM[f4], dx - 9, dy - 6, 18, 12, false, flip, 22, bx, by, bx + bw, by + bh);
-            } else {
-                static const GfxId DJUMP[8] = {GFX_ANIM_DOLPHIN_0,GFX_ANIM_DOLPHIN_1,GFX_ANIM_DOLPHIN_2,GFX_ANIM_DOLPHIN_3,GFX_ANIM_DOLPHIN_4,GFX_ANIM_DOLPHIN_5,GFX_ANIM_DOLPHIN_6,GFX_ANIM_DOLPHIN_7};
-                int jf = (int)(G.dolphins[i].jumpT * 7.99f) & 7;
-                int lift = (int)(fastSin(G.dolphins[i].jumpT * 3.14159f) * 8.0f);
-                blitGfx(fb, DJUMP[jf], dx - 10, dy - 7 - lift, 20, 14, false, flip, 31, bx, by, bx + bw, by + bh);
-            }
-        }
-    }
-
-    blitGfx(fb, landmarkForTheater(th, 0), bx - 4, by - 4, 30, 30, false, false, 31, bx, by, bx + bw, by + bh);
-    blitGfx(fb, landmarkForTheater(th, 1), bx + bw - 26, by + bh - 26, 28, 28, false, true, 31, bx, by, bx + bw, by + bh);
-    static const GfxId VESSELS[5] = {GFX_OBJ_RHIB_PATROL, GFX_OBJ_ARCTIC_ICEBREAKER, GFX_OBJ_TROPICAL_CATAMARAN, GFX_OBJ_CARGO_TANKER, GFX_OBJ_SAILING_SCHOONER};
-    int vx = bx + (int)(G.vessel.x * bw), vy = by + (int)(G.vessel.y * bh);
-    blitGfx(fb, VESSELS[G.vessel.kind % 5], vx - 11, vy - 6, 22, 12, false, fastCos(G.vessel.ang) < 0.0f, 30, bx, by, bx + bw, by + bh);
-
-    u16 gridCol = isPlayerBoard ? rgb8(85, 195, 235) : rgb8(110, 215, 250);
+    u16 gridCol = isPlayerBoard ? rgb8(48, 128, 175) : rgb8(70, 138, 185);
     for (int i = 0; i <= n; ++i) {
-        fillRectA(fb, gx0 + i * cell, gy0, 1, span, gridCol, 9);
-        fillRectA(fb, gx0, gy0 + i * cell, span, 1, gridCol, 9);
+        fillRect(fbTop, gx0 + i * cell, gy0, 1, span, gridCol);
+        fillRect(fbTop, gx0, gy0 + i * cell, span, 1, gridCol);
     }
 
     const Ship* ships = isPlayerBoard ? G.playerShips : G.enemyShips;
@@ -2235,195 +3035,44 @@ static void drawOceanBoard(u16* fb, int bx, int by, int bw, int bh, bool isPlaye
     for (int i = 0; i < sCnt; ++i) {
         bool sunk = G.isShipSunk(ships[i], board);
         if (isPlayerBoard || sunk || G.status != 0) {
-            int sx = gx0 + ships[i].c0 * cell, sy = gy0 + ships[i].r0 * cell;
-            int sw = ships[i].horiz ? (ships[i].len * cell) : cell;
-            int sh = ships[i].horiz ? cell : (ships[i].len * cell);
-            int shipState = !sunk ? 0 : (ships[i].sinkAnim > 0.72f ? 2 : 1);
-            int alpha = !sunk ? 31 : (shipState == 2 ? 19 : 29);
-            if (sunk) blitGfx(fb, GFX_VFX_OIL_SLICK, sx - 2, sy - 2, sw + 4, sh + 4, false, false, 16, bx, by, bx + bw, by + bh);
-            if (gGfxCount > 0) {
-                blitGfx(fb, shipGfxFor(ships[i].cls, !isPlayerBoard, shipState), sx + 1, sy + 1, sw - 2, sh - 2, !ships[i].horiz, false, alpha, bx, by, bx + bw, by + bh);
-            } else {
-                fillRectA(fb, sx + 2, sy + 2, sw - 4, sh - 4, isPlayerBoard ? rgb8(120, 155, 185) : rgb8(180, 70, 75), alpha);
-            }
-            if (sunk && ships[i].sinkAnim > 0.55f) {
-                blitGfx(fb, GFX_OBJ_LIFEBOAT, sx + sw / 2 - 4, sy + sh - 3, 9, 7, false, false, 28, bx, by, bx + bw, by + bh);
-            }
+            int sx = gx0 + ships[i].c0 * cell + 2, sy = gy0 + ships[i].r0 * cell + 2;
+            int sw = (ships[i].horiz ? ships[i].len * cell : cell) - 4;
+            int sh = (ships[i].horiz ? cell : ships[i].len * cell) - 4;
+            u16 hc = sunk ? rgb8(95, 58, 62) : (isPlayerBoard ? rgb8(105, 175, 215) : rgb8(205, 78, 86));
+            fillRect(fbTop, sx, sy, sw, sh, hc);
+            drawRect(fbTop, sx, sy, sw, sh, sunk ? rgb8(210, 90, 70) : rgb8(185, 232, 255));
         }
     }
 
-    if (!isPlayerBoard) {
-        for (int i = 0; i < G.featureCount; ++i) {
-            if (G.features[i].triggered) continue;
-            if (!G.features[i].revealed && G.status == 0) continue;
-            int fx = gx0 + G.features[i].c * cell + 1, fy = gy0 + G.features[i].r * cell + 1;
-            blitGfx(fb, G.features[i].kind == 0 ? GFX_OBJ_SEA_MINE : GFX_OBJ_SUPPLY_CRATE, fx, fy, cell - 2, cell - 2, false, false, 31, bx, by, bx + bw, by + bh);
-        }
-    }
-
-    static const GfxId FIRE8[8] = {GFX_VFX_FIRE_0,GFX_VFX_FIRE_1,GFX_VFX_FIRE_2,GFX_VFX_FIRE_3,GFX_VFX_FIRE_4,GFX_VFX_FIRE_5,GFX_VFX_FIRE_6,GFX_VFX_FIRE_7};
-    int fireIdx = ((int)(G.timeSec * 12.0f)) & 7;
     for (int r = 0; r < n; ++r) {
         for (int c = 0; c < n; ++c) {
             uint8_t st = board[r][c];
-            int cx = gx0 + c * cell, cy = gy0 + r * cell;
+            int cx = gx0 + c * cell + cell / 2;
+            int cy = gy0 + r * cell + cell / 2;
             if (st == 1) {
-                if (gGfxCount > 0) blitGfx(fb, GFX_VFX_MISS_RING, cx + 2, cy + 2, cell - 4, cell - 4, false, false, 26, bx, by, bx + bw, by + bh);
-                else drawCircleA(fb, cx + cell / 2, cy + cell / 2, cell / 4, rgb8(190, 238, 255), 22);
+                drawCircleA(fbTop, cx, cy, cell / 4, rgb8(165, 225, 250), 26);
             } else if (st == 2) {
-                bool submerged = false;
-                for (int s = 0; s < sCnt; ++s)
-                    if (G.shipContains(ships[s], c, r) && G.isShipSunk(ships[s], board) && ships[s].sinkAnim > 0.78f) submerged = true;
-                if (!submerged) {
-                    if (gGfxCount > 0) blitGfx(fb, FIRE8[(fireIdx + c + r) & 7], cx + 1, cy + 1, cell - 2, cell - 2, false, false, 29, bx, by, bx + bw, by + bh);
-                    else fillCircleA(fb, cx + cell / 2, cy + cell / 2, cell / 3, rgb8(255, 110, 24), 28);
-                } else blitGfx(fb, GFX_VFX_BUBBLE_CLUSTER, cx + 3, cy + 3, cell - 6, cell - 6, false, false, 16, bx, by, bx + bw, by + bh);
+                fillCircleA(fbTop, cx, cy, cell / 3, rgb8(255, 108, 36), 31);
+                fillCircleA(fbTop, cx, cy, cell / 5, rgb8(255, 230, 95), 31);
             } else if (st == 3) {
-                u16 lc = isPlayerBoard ? rgb8(255, 70, 90) : rgb8(46, 240, 170);
-                drawRect(fb, cx + 2, cy + 2, cell - 4, cell - 4, lc);
-                blitGfx(fb, isPlayerBoard ? GFX_ENEMY_SONAR_BUOY : GFX_OBJ_SONAR_BUOY, cx + 3, cy + 3, cell - 6, cell - 6, false, false, 26, bx, by, bx + bw, by + bh);
+                drawRect(fbTop, gx0 + c * cell + 2, gy0 + r * cell + 2, cell - 4, cell - 4,
+                         isPlayerBoard ? rgb8(255, 75, 95) : rgb8(46, 240, 175));
             }
         }
-    }
-
-    static const GfxId PM4[4]  = {GFX_PROJ_CRUISE_MISSILE_0,GFX_PROJ_CRUISE_MISSILE_1,GFX_PROJ_CRUISE_MISSILE_2,GFX_PROJ_CRUISE_MISSILE_3};
-    static const GfxId PMD4[4] = {GFX_PROJ_CRUISE_MISSILE_DIVE_0,GFX_PROJ_CRUISE_MISSILE_DIVE_1,GFX_PROJ_CRUISE_MISSILE_DIVE_2,GFX_PROJ_CRUISE_MISSILE_DIVE_3};
-    static const GfxId PS4[4]  = {GFX_PROJ_SALVO_ROCKET_0,GFX_PROJ_SALVO_ROCKET_1,GFX_PROJ_SALVO_ROCKET_2,GFX_PROJ_SALVO_ROCKET_3};
-    static const GfxId PSD4[4] = {GFX_PROJ_SALVO_ROCKET_DIVE_0,GFX_PROJ_SALVO_ROCKET_DIVE_1,GFX_PROJ_SALVO_ROCKET_DIVE_2,GFX_PROJ_SALVO_ROCKET_DIVE_3};
-    static const GfxId EM4[4]  = {GFX_ENEMY_CRUISE_MISSILE_0,GFX_ENEMY_CRUISE_MISSILE_1,GFX_ENEMY_CRUISE_MISSILE_2,GFX_ENEMY_CRUISE_MISSILE_3};
-    static const GfxId EMD4[4] = {GFX_ENEMY_CRUISE_MISSILE_DIVE_0,GFX_ENEMY_CRUISE_MISSILE_DIVE_1,GFX_ENEMY_CRUISE_MISSILE_DIVE_2,GFX_ENEMY_CRUISE_MISSILE_DIVE_3};
-    static const GfxId ES4[4]  = {GFX_ENEMY_SALVO_ROCKET_0,GFX_ENEMY_SALVO_ROCKET_1,GFX_ENEMY_SALVO_ROCKET_2,GFX_ENEMY_SALVO_ROCKET_3};
-    static const GfxId ESD4[4] = {GFX_ENEMY_SALVO_ROCKET_DIVE_0,GFX_ENEMY_SALVO_ROCKET_DIVE_1,GFX_ENEMY_SALVO_ROCKET_DIVE_2,GFX_ENEMY_SALVO_ROCKET_DIVE_3};
-    static const GfxId FLM4[4] = {GFX_VFX_MISSILE_FLAME_0,GFX_VFX_MISSILE_FLAME_1,GFX_VFX_MISSILE_FLAME_2,GFX_VFX_MISSILE_FLAME_3};
-
-    for (int i = 0; i < MAX_MISSILES; ++i) {
-        if (!G.missiles[i].active || G.missiles[i].enemy != isPlayerBoard) continue;
-        float p = G.missiles[i].prog;
-        float mgx = G.missiles[i].sx + (G.missiles[i].tx - G.missiles[i].sx) * p;
-        float mgy = G.missiles[i].sy + (G.missiles[i].ty - G.missiles[i].sy) * p;
-        float arc = fastSin(p * 3.14159f) * 22.0f;
-        int sx = gx0 + (int)(mgx * cell), sy = gy0 + (int)(mgy * cell - arc);
-        fillCircleA(fb, sx, sy + (int)arc, 3, rgb8(4, 14, 24), 14);
-        bool diving = (p > 0.56f);
-        int mf = diving ? ((int)(((p - 0.56f) / 0.44f) * 3.99f) & 3) : (((int)(G.timeSec * 18.0f) + i) & 3);
-        GfxId mid = G.missiles[i].enemy
-            ? (G.missiles[i].salvo ? (diving ? ESD4[mf] : ES4[mf]) : (diving ? EMD4[mf] : EM4[mf]))
-            : (G.missiles[i].salvo ? (diving ? PSD4[mf] : PS4[mf]) : (diving ? PMD4[mf] : PM4[mf]));
-        if (gGfxCount > 0) {
-            blitGfx(fb, FLM4[mf], sx - 4, sy + (G.missiles[i].enemy ? -12 : 4), 8, 10, true, G.missiles[i].enemy, 28, bx, by, bx + bw, by + bh);
-            blitGfx(fb, mid, sx - 4, sy - 8, 8, 16, true, G.missiles[i].enemy, 31, bx, by, bx + bw, by + bh);
-        } else {
-            fillCircleA(fb, sx, sy, 3, rgb8(255, 220, 80), 31);
-        }
-    }
-    for (int i = 0; i < MAX_TORPS; ++i) {
-        if (!G.torps[i].active || G.torps[i].enemy != isPlayerBoard) continue;
-        int tx = gx0 + (int)((G.torps[i].col + 0.5f) * cell), ty = gy0 + (int)(G.torps[i].gy * cell);
-        blitGfx(fb, GFX_VFX_TORPEDO_WAKE, tx - 4, ty + (G.torps[i].enemy ? -14 : 4), 8, 14, false, false, 20, bx, by, bx + bw, by + bh);
-        blitGfx(fb, G.torps[i].enemy ? GFX_ENEMY_TORPEDO : GFX_PROJ_TORPEDO, tx - 3, ty - 8, 6, 16, true, G.torps[i].enemy, 31, bx, by, bx + bw, by + bh);
-    }
-    for (int i = 0; i < MAX_JETS; ++i) {
-        if (!G.jets[i].active || G.jets[i].enemy != isPlayerBoard) continue;
-        float jx = G.jets[i].enemy ? ((n + 1.5f) - G.jets[i].prog * (n + 3.0f)) : (-1.5f + G.jets[i].prog * (n + 3.0f));
-        int px = gx0 + (int)(jx * cell), py = gy0 + (int)((G.jets[i].row + 0.5f) * cell);
-        blitGfx(fb, GFX_VFX_JET_CONTRAIL, px + (G.jets[i].enemy ? 10 : -26), py - 4, 18, 8, false, G.jets[i].enemy, 18, bx, by, bx + bw, by + bh);
-        blitGfx(fb, G.jets[i].enemy ? GFX_ENEMY_JET : GFX_VFX_FIGHTER_JET, px - 13, py - 9, 26, 18, false, G.jets[i].enemy, 31, bx, by, bx + bw, by + bh);
-    }
-    if (G.sat.active && G.sat.enemy == isPlayerBoard) {
-        int beamY = gy0 + (int)(G.sat.prog * span);
-        u16 bc = G.sat.enemy ? rgb8(255, 70, 96) : rgb8(180, 120, 255);
-        fillRectA(fb, gx0, beamY - 3, span, 6, bc, 16);
-        fillRect(fb, gx0, beamY, span, 1, rgb8(240, 225, 255));
-        blitGfx(fb, G.sat.enemy ? GFX_ENEMY_SATELLITE : GFX_OBJ_SATELLITE, gx0 + span / 2 - 10, beamY - 6, 20, 12, false, false, 31, bx, by, bx + bw, by + bh);
-    }
-
-    static const GfxId EXP8[8] = {GFX_VFX_EXP_0,GFX_VFX_EXP_1,GFX_VFX_EXP_2,GFX_VFX_EXP_3,GFX_VFX_EXP_4,GFX_VFX_EXP_5,GFX_VFX_EXP_6,GFX_VFX_EXP_7};
-    static const GfxId SPL8[8] = {GFX_VFX_SPLASH_0,GFX_VFX_SPLASH_1,GFX_VFX_SPLASH_2,GFX_VFX_SPLASH_3,GFX_VFX_SPLASH_4,GFX_VFX_SPLASH_5,GFX_VFX_SPLASH_6,GFX_VFX_SPLASH_7};
-    static const GfxId LNC4[4] = {GFX_VFX_MISSILE_LAUNCH_0,GFX_VFX_MISSILE_LAUNCH_1,GFX_VFX_MISSILE_LAUNCH_2,GFX_VFX_MISSILE_LAUNCH_3};
-    for (int i = 0; i < MAX_FX; ++i) {
-        if (!G.fx[i].active || G.fx[i].onPlayer != isPlayerBoard) continue;
-        int px = gx0 + (int)(G.fx[i].gx * cell), py = gy0 + (int)(G.fx[i].gy * cell);
-        float p = G.fx[i].prog;
-        int a = (int)((1.0f - p * 0.55f) * 31.0f);
-        if (G.fx[i].kind == 0) {
-            int fIdx = (int)(p * 7.99f) & 7;
-            int sz = (int)((float)cell * 1.55f * G.fx[i].scale);
-            if (gGfxCount > 0) blitGfx(fb, EXP8[fIdx], px - sz / 2, py - sz / 2, sz, sz, false, false, a, bx, by, bx + bw, by + bh);
-            else fillCircleA(fb, px, py, sz / 2, rgb8(255, 130, 30), a);
-        } else if (G.fx[i].kind == 1) {
-            int fIdx = (int)(p * 7.99f) & 7;
-            int sz = (int)((float)cell * 1.30f);
-            if (gGfxCount > 0) blitGfx(fb, SPL8[fIdx], px - sz / 2, py - sz / 2, sz, sz, false, false, a, bx, by, bx + bw, by + bh);
-            else drawCircleA(fb, px, py, sz / 2, rgb8(220, 248, 255), a);
-        } else if (G.fx[i].kind == 2) {
-            int rad = (int)(5.0f + p * cell * 2.2f);
-            drawCircleA(fb, px, py, rad, G.fx[i].enemyTint ? rgb8(255, 75, 95) : rgb8(46, 240, 175), (int)((1.0f - p) * 31.0f));
-        } else if (G.fx[i].kind == 3) {
-            int fIdx = (int)(p * 3.99f) & 3;
-            blitGfx(fb, LNC4[fIdx], px - 10, py - 10, 20, 20, false, false, a, bx, by, bx + bw, by + bh);
-        }
-    }
-
-    int hx = bx + (int)(G.heli.x * bw), hy = by + (int)(G.heli.y * bh);
-    blitGfx(fb, GFX_OBJ_HELI_BODY, hx - 8, hy - 6, 16, 12, false, fastCos(G.heli.ang) < 0.0f, 30, bx, by, bx + bw, by + bh);
-    blitGfx(fb, GFX_OBJ_HELI_ROTOR, hx - 8, hy - 8, 16, 16, (((int)(G.timeSec * 30.0f)) & 1) != 0, false, 22, bx, by, bx + bw, by + bh);
-
-    static const GfxId GULL8[8]   = {GFX_ANIM_SEAGULL_0,GFX_ANIM_SEAGULL_1,GFX_ANIM_SEAGULL_2,GFX_ANIM_SEAGULL_3,GFX_ANIM_SEAGULL_4,GFX_ANIM_SEAGULL_5,GFX_ANIM_SEAGULL_6,GFX_ANIM_SEAGULL_7};
-    static const GfxId PARROT8[8] = {GFX_ANIM_PARROT_0,GFX_ANIM_PARROT_1,GFX_ANIM_PARROT_2,GFX_ANIM_PARROT_3,GFX_ANIM_PARROT_4,GFX_ANIM_PARROT_5,GFX_ANIM_PARROT_6,GFX_ANIM_PARROT_7};
-    static const GfxId TOUCAN8[8] = {GFX_ANIM_TOUCAN_0,GFX_ANIM_TOUCAN_1,GFX_ANIM_TOUCAN_2,GFX_ANIM_TOUCAN_3,GFX_ANIM_TOUCAN_4,GFX_ANIM_TOUCAN_5,GFX_ANIM_TOUCAN_6,GFX_ANIM_TOUCAN_7};
-    static const GfxId ALBAT4[4]  = {GFX_ANIM_ALBATROSS_0,GFX_ANIM_ALBATROSS_1,GFX_ANIM_ALBATROSS_2,GFX_ANIM_ALBATROSS_3};
-    for (int i = 0; i < MAX_BIRDS; ++i) {
-        int px = bx + (int)(G.birds[i].x * bw), py = by + (int)(G.birds[i].y * bh);
-        int wf = ((int)G.birds[i].wing) & 7;
-        GfxId bid = (G.birds[i].kind == 1) ? PARROT8[wf] : ((G.birds[i].kind == 2) ? TOUCAN8[wf] : ((G.birds[i].kind == 3) ? ALBAT4[wf & 3] : GULL8[wf]));
-        blitGfx(fb, bid, px - 7, py - 6, 14, 12, false, fastCos(G.birds[i].ang) < 0.0f, 30, bx, by, bx + bw, by + bh);
-    }
-
-    // Weather atmosphere tint is pre-baked into gWaterTile for 60 FPS!
-
-    if (wx == WX_STORM || wx == WX_SNOW) {
-        static const GfxId SN3[3] = {GFX_VFX_SNOWFLAKE_0, GFX_VFX_SNOWFLAKE_1, GFX_VFX_SNOWFLAKE_2};
-        for (int i = 0; i < MAX_DROPS; ++i) {
-            int dx = bx + (int)(G.drops[i].x * bw), dy = by + (int)(G.drops[i].y * bh);
-            if (wx == WX_STORM) drawLine(fb, dx, dy, dx - 2, dy + 5, rgb8(180, 210, 235), 16);
-            else blitGfx(fb, SN3[i % 3], dx - 3, dy - 3, 6, 6, false, false, 24, bx, by, bx + bw, by + bh);
-        }
-    }
-    if (G.lightningFlash > 0.05f) {
-        blitGfx(fb, GFX_VFX_LIGHTNING_BOLT, bx + bw / 2 - 12, by, 24, 52, false, false, (int)(G.lightningFlash * 30.0f), bx, by, bx + bw, by + bh);
-        fillRectA(fb, bx, by, bw, bh, rgb8(230, 244, 255), (int)(G.lightningFlash * 14.0f));
-    }
-
-    if (interactive && G.status == 0) {
-        int rx = gx0 + G.cursorC * cell, ry = gy0 + G.cursorR * cell;
-        u16 rc = rgb8(255, 230, 80);
-        if (G.activeWeapon == W_SONAR) {
-            rc = rgb8(46, 240, 170);
-            drawRect(fb, gx0 + (G.cursorC - 1) * cell, gy0 + (G.cursorR - 1) * cell, cell * 3, cell * 3, rc);
-        } else if (G.activeWeapon == W_TORPEDO) {
-            rc = rgb8(56, 200, 255); fillRectA(fb, rx, gy0, cell, span, rc, 6);
-        } else if (G.activeWeapon == W_JETS) {
-            rc = rgb8(255, 175, 64); fillRectA(fb, gx0, ry, span, cell, rc, 6);
-        } else if (G.activeWeapon == W_SALVO) {
-            rc = rgb8(255, 86, 134);
-            fillRectA(fb, rx - cell, ry, cell * 3, cell, rc, 6);
-            fillRectA(fb, rx, ry - cell, cell, cell * 3, rc, 6);
-        }
-        drawRect(fb, rx, ry, cell, cell, rc);
     }
 }
 
 static void renderTopScreen() {
     const TheaterDef& th = G.curTheater();
     fillRect(fbTop, 0, 0, SCR_W, SCR_H, rgb8(6, 16, 28));
-    drawOceanBoard(fbTop, 4, 14, 166, 166, !G.showPlayerOnBot, false);
+    drawMiniBoardTop(4, 14, 166, 166, !G.showPlayerOnBot);
     drawRect(fbTop, 4, 14, 166, 166, (!G.showPlayerOnBot && G.alertFlash > 0.1f) ? rgb8(255, 65, 85) : rgb8(42, 92, 132));
 
     fillRect(fbTop, 0, 0, SCR_W, 12, rgb8(10, 28, 48));
-    drawText(fbTop, 6, 3, G.showPlayerOnBot ? "ENEMY WATERS (LIVE)" : "YOUR FLEET (LIVE)", rgb8(120, 224, 255));
+    drawText(fbTop, 6, 3, G.showPlayerOnBot ? "ENEMY WATERS (MAP)" : "YOUR FLEET (LIVE)", rgb8(120, 224, 255));
     char stBuf[24];
     std::snprintf(stBuf, sizeof(stBuf), "STG %d  %s", G.stage, WX_NAME[th.wx[((int)G.wxPhase) & 3]]);
-    drawText(fbTop, 164, 3, stBuf, rgb8(255, 220, 110));
+    drawText(fbTop, 162, 3, stBuf, rgb8(255, 220, 110));
 
     fillRect(fbTop, 174, 14, 78, 166, rgb8(10, 24, 40));
     drawRect(fbTop, 174, 14, 78, 166, rgb8(36, 78, 114));
@@ -2458,8 +3107,8 @@ static void renderTopScreen() {
     drawText(fbTop, 178, 115, line, rgb8(255, 102, 118));
 
     fillRect(fbTop, 178, 124, 70, 1, rgb8(36, 78, 114));
-    drawText(fbTop, 178, 129, "X:SWAP BOARD", rgb8(150, 180, 205));
-    drawText(fbTop, 178, 138, "L/R:WEAPONS", rgb8(150, 180, 205));
+    drawText(fbTop, 178, 129, "L/R:ZOOM +/-", rgb8(120, 235, 255));
+    drawText(fbTop, 178, 138, "X:BOARD B:CAM", rgb8(150, 180, 205));
     drawText(fbTop, 178, 147, gAudioOn ? "Y:SFX ON" : "Y:SFX OFF", gAudioOn ? rgb8(90, 235, 170) : rgb8(220, 90, 90));
     drawText(fbTop, 178, 156, "START:RETRY", rgb8(150, 180, 205));
     drawText(fbTop, 178, 165, gFatOk ? "AUTO-SAVE ON" : "SAVE:NO SD", gFatOk ? rgb8(80, 235, 175) : rgb8(190, 160, 95));
@@ -2468,65 +3117,54 @@ static void renderTopScreen() {
     drawText(fbTop, 5, 184, G.ticker, rgb8(245, 248, 255));
 }
 
-static void renderBottomScreen() {
-    fillRect(fbBot, 0, 0, SCR_W, SCR_H, rgb8(5, 14, 24));
-    drawOceanBoard(fbBot, 0, 0, SCR_W, 168, G.showPlayerOnBot, true);
+// =========================================================================
+// EXACT 3D RAY-PLANE INTERSECTION FOR TOUCH PICKING AT ANY ZOOM / TILT / PAN
+// =========================================================================
+static bool pickGridCell3D(int tx, int ty, int& outC, int& outR) {
+    float fx = gCam.tgtX - gCam.eyeX;
+    float fy = gCam.tgtY - gCam.eyeY;
+    float fz = gCam.tgtZ - gCam.eyeZ;
+    float flen = sqrtf(fx * fx + fy * fy + fz * fz);
+    if (flen < 0.001f) return false;
+    fx /= flen; fy /= flen; fz /= flen;
 
-    if (G.showPlayerOnBot) drawText(fbBot, 4, 4, "MY FLEET", rgb8(80, 240, 180));
-    else if (!G.playerTurn || G.hasActiveProjectiles()) drawText(fbBot, 4, 4, "WAIT...", rgb8(255, 95, 110));
-    else drawText(fbBot, 4, 4, "ATTACK!", rgb8(255, 215, 90));
-    if (G.showPlayerOnBot && G.shotsFired == 0) drawText(fbBot, 4, 13, "TAP:ROT", rgb8(255, 225, 110));
+    float rx = -fz, ry = 0.0f, rz = fx;
+    float rlen = sqrtf(rx * rx + rz * rz);
+    if (rlen < 0.001f) { rx = 1.0f; rz = 0.0f; } else { rx /= rlen; rz /= rlen; }
 
-    fillRect(fbBot, 0, 168, SCR_W, 24, rgb8(8, 20, 34));
-    fillRect(fbBot, 0, 168, SCR_W, 1, rgb8(50, 115, 160));
+    float ux = ry * fz - rz * fy;
+    float uy = rz * fx - rx * fz;
+    float uz = rx * fy - ry * fx;
 
-    const char* labels[7] = {"CAN", "SNR", "TRP", "SLV", "JET", "SAT", "FLT"};
-    const char* lockTag[6] = {"", "S50", "S54", "S58", "S62", "S66"};
-    const u16 cols[7] = {
-        rgb8(90, 195, 255), rgb8(46, 230, 166), rgb8(56, 189, 248),
-        rgb8(255, 92, 138), rgb8(255, 196, 64), rgb8(192, 132, 252), rgb8(148, 196, 230)
-    };
-    for (int i = 0; i < 7; ++i) {
-        int bx = 3 + i * 36;
-        bool unlocked = (i == 0 || i == 6) || G.weaponUnlocked(i);
-        bool sel = (i < 6 && G.activeWeapon == i) || (i == 6 && G.showPlayerOnBot);
-        bool avail = (i == 0 || i == 6) || (unlocked && G.charges[i] > 0);
-        u16 bg = sel ? rgb8(24, 72, 108) : (avail ? rgb8(14, 34, 54) : rgb8(10, 15, 22));
-        u16 bd = sel ? cols[i] : (avail ? rgb8(44, 88, 122) : rgb8(26, 34, 44));
-        fillRect(fbBot, bx, 170, 35, 20, bg);
-        drawRect(fbBot, bx, 170, 35, 20, bd);
-        drawText(fbBot, bx + 4, 173, labels[i], avail ? cols[i] : rgb8(78, 88, 98));
-        if (i >= 1 && i <= 5) {
-            if (!unlocked) drawText(fbBot, bx + 7, 181, lockTag[i], rgb8(95, 105, 118));
-            else {
-                char q[8]; std::snprintf(q, sizeof(q), "X%d", G.charges[i]);
-                drawText(fbBot, bx + 11, 181, q, avail ? rgb8(245, 250, 255) : rgb8(75, 85, 95));
-            }
-        } else if (i == 0) {
-            drawText(fbBot, bx + 9, 181, "INF", rgb8(210, 240, 255));
-        } else {
-            drawText(fbBot, bx + 5, 181, G.showPlayerOnBot ? "FOE" : "YOU", rgb8(210, 240, 255));
-        }
-    }
+    constexpr float TAN_HALF_FOV = 0.4244748f;
+    constexpr float ASPECT = 256.0f / 192.0f;
+    float ndcX = ((float)tx / 128.0f) - 1.0f;
+    float ndcY = 1.0f - ((float)ty / 96.0f);
 
-    if (G.status != 0) {
-        fillRectA(fbBot, 28, 60, 200, 48, rgb8(8, 22, 38), 28);
-        drawRect(fbBot, 28, 60, 200, 48, G.status == 1 ? rgb8(255, 220, 80) : rgb8(255, 80, 95));
-        drawText(fbBot, 54, 70, G.status == 1 ? "SECTOR CLEARED!" : "FLEET DESTROYED!", G.status == 1 ? rgb8(255, 230, 90) : rgb8(255, 100, 110), 2);
-        const char* hint = (G.statusLockFrames > 0) ? "STAND BY..." : (G.status == 1 ? "TAP OR PRESS A: NEXT STAGE" : "TAP OR PRESS A: RETRY");
-        drawText(fbBot, (G.statusLockFrames > 0) ? 104 : 48, 92, hint, rgb8(220, 242, 255));
-    }
+    float dx = fx + rx * (ndcX * ASPECT * TAN_HALF_FOV) + ux * (ndcY * TAN_HALF_FOV);
+    float dy = fy + ry * (ndcX * ASPECT * TAN_HALF_FOV) + uy * (ndcY * TAN_HALF_FOV);
+    float dz = fz + rz * (ndcX * ASPECT * TAN_HALF_FOV) + uz * (ndcY * TAN_HALF_FOV);
+    if (dy >= -0.001f) return false;
+
+    float t = -gCam.eyeY / dy;
+    if (t <= 0.0f) return false;
+    float wx = gCam.eyeX + t * dx;
+    float wz = gCam.eyeZ + t * dz;
+
+    if (wx < -BOARD_HALF || wx >= BOARD_HALF || wz < -BOARD_HALF || wz >= BOARD_HALF) return false;
+    float cs = G.cellWorld();
+    int c = (int)((wx + BOARD_HALF) / cs);
+    int r = (int)((wz + BOARD_HALF) / cs);
+    if (c < 0 || c >= G.gridN || r < 0 || r >= G.gridN) return false;
+    outC = c; outR = r;
+    return true;
 }
 
-static void handleTouch(int tx, int ty) {
-    if (G.status != 0) {
-        if (G.statusLockFrames <= 0) G.initStage(G.status == 1 ? G.stage + 1 : G.stage);
-        return;
-    }
+static bool handleHudTouch(int tx, int ty) {
     if (ty >= 168) {
-        if (tx < 3) return;
+        if (tx < 3) return true;
         int idx = (tx - 3) / 36;
-        if (idx < 0 || idx > 6) return;
+        if (idx < 0 || idx > 6) return true;
         if (idx == 6) {
             G.showPlayerOnBot = !G.showPlayerOnBot;
             playSynth(fbCrate, sizeof(fbCrate), 13000, 60);
@@ -2544,40 +3182,65 @@ static void handleTouch(int tx, int ty) {
             G.showPlayerOnBot = false;
             playSynth(fbCrate, sizeof(fbCrate), 12000, 65);
         }
-        return;
+        return true;
     }
-    int cell = 168 / G.gridN;
-    int span = cell * G.gridN;
-    int gx0 = (SCR_W - span) / 2, gy0 = (168 - span) / 2;
-    if (tx < gx0 || tx >= gx0 + span || ty < gy0 || ty >= gy0 + span) return;
-    int c = (tx - gx0) / cell, r = (ty - gy0) / cell;
-    if (c >= 0 && c < G.gridN && r >= 0 && r < G.gridN) {
-        G.cursorC = c; G.cursorR = r;
-        G.fireAtCell(c, r);
+
+    if (tx >= 224 && ty <= 72 && gCam.mode == CAM_TACTICAL) {
+        if (ty >= 2 && ty <= 25) {
+            gCam.adjustZoom(0.45f);
+            playSynth(fbCrate, sizeof(fbCrate), 14000, 55);
+            char zb[48];
+            int z10 = (int)(gCam.targetZoom * 10.0f + 0.5f);
+            std::snprintf(zb, sizeof(zb), "HD ZOOM IN: %d.%dX (DRAG TO PAN!)", z10 / 10, z10 % 10);
+            G.setTicker(zb);
+            return true;
+        }
+        if (ty >= 26 && ty <= 48) {
+            gCam.adjustZoom(-0.45f);
+            playSynth(fbCrate, sizeof(fbCrate), 11000, 55);
+            char zb[48];
+            int z10 = (int)(gCam.targetZoom * 10.0f + 0.5f);
+            std::snprintf(zb, sizeof(zb), "ZOOM OUT: %d.%dX", z10 / 10, z10 % 10);
+            G.setTicker(zb);
+            return true;
+        }
+        if (ty >= 49 && ty <= 70) {
+            gCam.mode25D = !gCam.mode25D;
+            playSynth(fbCrate, sizeof(fbCrate), 12500, 55);
+            G.setTicker(gCam.mode25D ? "CAMERA: 2.5D DEPTH VIEW" : "CAMERA: TOP-DOWN VIEW");
+            return true;
+        }
     }
+    return false;
 }
 
 int main() {
-    videoSetMode(MODE_5_2D);
+    lcdMainOnBottom();
+    videoSetMode(MODE_0_3D);
     videoSetModeSub(MODE_5_2D);
-    vramSetBankA(VRAM_A_MAIN_BG);
+
+    vramSetBankA(VRAM_A_TEXTURE_SLOT0);
+    vramSetBankB(VRAM_B_TEXTURE_SLOT1);
+    vramSetBankD(VRAM_D_TEXTURE_SLOT2);
+    vramSetBankE(VRAM_E_TEX_PALETTE);
     vramSetBankC(VRAM_C_SUB_BG);
 
-    int bgTop = bgInit(3, BgType_Bmp16, BgSize_B16_256x256, 0, 0);
-    int bgBot = bgInitSub(3, BgType_Bmp16, BgSize_B16_256x256, 0, 0);
+    int bgTop = bgInitSub(3, BgType_Bmp16, BgSize_B16_256x256, 0, 0);
     u16* vramTop = bgGetGfxPtr(bgTop);
-    u16* vramBot = bgGetGfxPtr(bgBot);
 
-    // Paint an immediate dark-ocean splash frame BEFORE NitroFS I/O so screens never stay white
+    glInit();
+    glEnable(GL_TEXTURE_2D | GL_BLEND | GL_ANTIALIAS);
+    glClearColor(1, 6, 12, 31);
+    glClearPolyID(63);
+    glClearDepth(GL_MAX_DEPTH);
+    glViewport(0, 0, 255, 191);
+
     fillRect(fbTop, 0, 0, SCR_W, SCR_H, rgb8(6, 22, 42));
-    drawText(fbTop, 42, 86, "NAVAL BATTLESHIP HD", rgb8(120, 228, 255), 2);
-    drawText(fbTop, 64, 108, "LOADING NITROFS ASSETS...", rgb8(230, 245, 255), 1);
-    fillRect(fbBot, 0, 0, SCR_W, SCR_H, rgb8(5, 16, 30));
+    drawText(fbTop, 36, 82, "NAVAL BATTLESHIP 3D", rgb8(120, 228, 255), 2);
+    drawText(fbTop, 56, 108, "LOADING 3D HD TEXTURES...", rgb8(230, 245, 255), 1);
     DC_FlushRange(fbTop, sizeof(fbTop));
-    DC_FlushRange(fbBot, sizeof(fbBot));
     swiWaitForVBlank();
     dmaCopy(fbTop, vramTop, sizeof(fbTop));
-    dmaCopy(fbBot, vramBot, sizeof(fbBot));
 
     initTrigLut();
     soundEnable();
@@ -2595,7 +3258,11 @@ int main() {
     }
 
     touchPosition touch;
-    bool prevTouch = false;
+    bool touchActive = false;
+    bool touchConsumedByHud = false;
+    bool touchDragged = false;
+    int  touchStartX = 0, touchStartY = 0;
+    int  touchPrevX = 0,  touchPrevY = 0;
     uint32_t frameNum = 0;
 
     while (1) {
@@ -2604,13 +3271,32 @@ int main() {
         u32 kh = keysHeld();
         bool forceTop = (kd != 0);
 
-        if (kd & KEY_UP)    { if (--G.cursorR < 0) G.cursorR = G.gridN - 1; }
-        if (kd & KEY_DOWN)  { if (++G.cursorR >= G.gridN) G.cursorR = 0; }
-        if (kd & KEY_LEFT)  { if (--G.cursorC < 0) G.cursorC = G.gridN - 1; }
-        if (kd & KEY_RIGHT) { if (++G.cursorC >= G.gridN) G.cursorC = 0; }
-        if (kd & KEY_A)     { G.fireAtCell(G.cursorC, G.cursorR); }
-        if (kd & KEY_X)     { G.showPlayerOnBot = !G.showPlayerOnBot; }
-        if (kd & KEY_Y)     { gAudioOn = !gAudioOn; updateAudioAmbience(SFX_NONE); saveProgress(G.stage, gBestScore, gAudioOn); }
+        if (kd & KEY_UP) {
+            if (--G.cursorR < 0) G.cursorR = G.gridN - 1;
+            if (gCam.zoom > 1.05f) gCam.panZ = G.gridToWorldZ(G.cursorR + 0.5f) * 0.7f;
+        }
+        if (kd & KEY_DOWN) {
+            if (++G.cursorR >= G.gridN) G.cursorR = 0;
+            if (gCam.zoom > 1.05f) gCam.panZ = G.gridToWorldZ(G.cursorR + 0.5f) * 0.7f;
+        }
+        if (kd & KEY_LEFT) {
+            if (--G.cursorC < 0) G.cursorC = G.gridN - 1;
+            if (gCam.zoom > 1.05f) gCam.panX = G.gridToWorldX(G.cursorC + 0.5f) * 0.7f;
+        }
+        if (kd & KEY_RIGHT) {
+            if (++G.cursorC >= G.gridN) G.cursorC = 0;
+            if (gCam.zoom > 1.05f) gCam.panX = G.gridToWorldX(G.cursorC + 0.5f) * 0.7f;
+        }
+        if (kd & KEY_A) { G.fireAtCell(G.cursorC, G.cursorR); }
+        if (kd & KEY_B) {
+            if (gCam.mode != CAM_TACTICAL) gCam.cancelCinematic();
+            else {
+                gCam.mode25D = !gCam.mode25D;
+                G.setTicker(gCam.mode25D ? "CAMERA: 2.5D DEPTH VIEW" : "CAMERA: TOP-DOWN VIEW");
+            }
+        }
+        if (kd & KEY_X) { G.showPlayerOnBot = !G.showPlayerOnBot; }
+        if (kd & KEY_Y) { gAudioOn = !gAudioOn; updateAudioAmbience(SFX_NONE); saveProgress(G.stage, gBestScore, gAudioOn); }
         if (kd & KEY_START) {
             if ((kh & KEY_L) && (kh & KEY_R)) {
                 resetProgress(gAudioOn);
@@ -2620,40 +3306,81 @@ int main() {
                 G.initStage(G.stage, false);
             }
         }
-        if ((kd & KEY_SELECT) && (kh & KEY_L) && (kh & KEY_R)) { G.initStage(G.stage + 1); }
-        if (kd & (KEY_L | KEY_R)) {
-            if (!(kh & KEY_SELECT)) {
-                int dir = (kd & KEY_R) ? 1 : -1;
+        if (kd & KEY_SELECT) {
+            if ((kh & KEY_L) && (kh & KEY_R)) {
+                G.initStage(G.stage + 1);
+            } else {
                 int w = (int)G.activeWeapon;
                 for (int step = 0; step < 5; ++step) {
-                    w = (w + dir + 5) % 5;
+                    w = (w + 1) % 5;
                     if (w == 0 || (G.weaponUnlocked(w) && G.charges[w] > 0)) { G.activeWeapon = (WeaponType)w; break; }
                 }
             }
         }
 
+        if (gCam.mode == CAM_TACTICAL && !(kh & KEY_SELECT) && !(kh & KEY_START)) {
+            if (kh & KEY_R) gCam.adjustZoom(0.038f);
+            if (kh & KEY_L) gCam.adjustZoom(-0.038f);
+        }
+
         if (kh & KEY_TOUCH) {
             touchRead(&touch);
             if (touch.px != 0 || touch.py != 0) {
-                if (!prevTouch) { handleTouch(touch.px, touch.py); forceTop = true; }
-                prevTouch = true;
+                if (!touchActive) {
+                    touchActive = true;
+                    touchDragged = false;
+                    touchStartX = touchPrevX = touch.px;
+                    touchStartY = touchPrevY = touch.py;
+                    forceTop = true;
+                    if (G.status != 0) {
+                        if (G.statusLockFrames <= 0) G.initStage(G.status == 1 ? G.stage + 1 : G.stage);
+                        touchConsumedByHud = true;
+                    } else if (gCam.mode == CAM_MISSILE_FOLLOW || gCam.mode == CAM_IMPACT_SLOWMO) {
+                        gCam.cancelCinematic();
+                        touchConsumedByHud = true;
+                    } else {
+                        touchConsumedByHud = handleHudTouch(touch.px, touch.py);
+                    }
+                } else if (!touchConsumedByHud && gCam.mode == CAM_TACTICAL) {
+                    int dx = touch.px - touchPrevX;
+                    int dy = touch.py - touchPrevY;
+                    int totalD = std::abs(touch.px - touchStartX) + std::abs(touch.py - touchStartY);
+                    if (totalD >= 8 && gCam.zoom > 1.05f) {
+                        touchDragged = true;
+                        float panSpd = 0.036f / gCam.zoom;
+                        gCam.panX -= (float)dx * panSpd;
+                        gCam.panZ -= (float)dy * panSpd;
+                    }
+                    touchPrevX = touch.px;
+                    touchPrevY = touch.py;
+                }
             }
-        } else {
-            prevTouch = false;
+        } else if (touchActive) {
+            if (!touchConsumedByHud && !touchDragged && G.status == 0 && gCam.mode == CAM_TACTICAL) {
+                int c = -1, r = -1;
+                if (pickGridCell3D(touchStartX, touchStartY, c, r)) {
+                    G.cursorC = c; G.cursorR = r;
+                    G.fireAtCell(c, r);
+                    forceTop = true;
+                }
+            }
+            touchActive = false;
+            touchConsumedByHud = false;
+            touchDragged = false;
         }
 
         G.stepSim(1.0f / 60.0f);
 
-        // Active touch screen at full 60 FPS; secondary top overview at 30 FPS (or instant on input/combat!)
+        render3DBottomScreen();
         bool doTop = forceTop || ((frameNum & 1u) == 0u);
-        if (doTop) renderTopScreen();
-        renderBottomScreen();
+        if (doTop) {
+            renderTopScreen();
+            DC_FlushRange(fbTop, sizeof(fbTop));
+        }
 
-        if (doTop) DC_FlushRange(fbTop, sizeof(fbTop));
-        DC_FlushRange(fbBot, sizeof(fbBot));
+        glFlush(0);
         swiWaitForVBlank();
         if (doTop) dmaCopy(fbTop, vramTop, sizeof(fbTop));
-        dmaCopy(fbBot, vramBot, sizeof(fbBot));
         frameNum++;
     }
     return 0;
