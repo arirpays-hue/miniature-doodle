@@ -17,6 +17,7 @@ static constexpr int MAX_FEATURES = 8;
 static constexpr int MAX_MISSILES = 12;
 static constexpr int MAX_TORPS = 4;
 static constexpr int MAX_JETS = 2;
+static constexpr int MAX_BOMBS = 8;
 static constexpr int MAX_FX = 48;
 static constexpr int MAX_MARINE = 14;
 static constexpr int MAX_SCHOOLS = 5;
@@ -340,18 +341,29 @@ static int ensureTex3D(GfxId id, bool repeatWrap = false) {
     return tid;
 }
 
-// MULTI-SLOT AUTOMATIC SAVE SYSTEM (3 SLOTS + PREFS + V1 MIGRATION)
-// Saves 3 independent campaign slots, career stats & camera/audio prefs.
+// DIFFICULTY LEVELS + MULTI-SLOT AUTOMATIC SAVE SYSTEM (V3 + V1/V2 MIGRATION)
+// Saves 3 independent campaign slots, difficulty, career stats & camera/audio prefs.
 // =========================================================================
+enum Difficulty : uint8_t {
+    DIFF_EASY = 0,
+    DIFF_NORMAL = 1,
+    DIFF_HARD = 2,
+    DIFF_EXTREME = 3
+};
+static const char* DIFF_NAME[4]  = { "EASY", "NORMAL", "HARD", "EXTREME" };
+static const char* DIFF_SHORT[4] = { "EASY", "NORM", "HARD", "EXTR" };
+static const char* DIFF_RANK[4]  = { "CADET", "CAPTAIN", "ADMIRAL", "LEGEND" };
+
 static constexpr int SAVE_SLOTS = 3;
 struct SaveSlot {
-    bool used;
-    int  stage;
-    int  maxStage;
-    int  bestScore;
-    int  totalWins;
-    int  totalSunk;
-    int  lastTheater;
+    bool    used;
+    int     stage;
+    int     maxStage;
+    int     bestScore;
+    int     totalWins;
+    int     totalSunk;
+    int     lastTheater;
+    uint8_t difficulty;
 };
 
 static bool gFatOk = false;
@@ -364,6 +376,7 @@ static int  gSavedStage = 1;
 static int  gMaxStage = 1;
 static int  gBestScore = 0;
 static int  gLastSavedTheater = 0;
+static Difficulty gDifficulty = DIFF_NORMAL;
 
 static inline void putLE32(uint8_t* p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
@@ -393,7 +406,7 @@ static uint32_t calcSaveCsumV2(const uint8_t* data, size_t len) {
 
 static void clearSlotData(int idx) {
     if (idx < 0 || idx >= SAVE_SLOTS) return;
-    gSlots[idx] = {false, 1, 1, 0, 0, 0, 0};
+    gSlots[idx] = {false, 1, 1, 0, 0, 0, 0, (uint8_t)DIFF_NORMAL};
 }
 
 static void syncActiveSlotGlobals() {
@@ -402,6 +415,7 @@ static void syncActiveSlotGlobals() {
     gSavedStage = s.used ? s.stage : 1;
     gMaxStage   = s.used ? s.maxStage : 1;
     gBestScore  = s.used ? s.bestScore : 0;
+    gDifficulty = s.used ? (Difficulty)(s.difficulty & 3u) : DIFF_NORMAL;
 }
 
 static int countUsedSlots() {
@@ -432,10 +446,10 @@ static bool writeAllSaveSlots(bool audioOn) {
     syncActiveSlotGlobals();
     if (!gFatOk) return false;
 
-    uint8_t buf[112];
+    uint8_t buf[124];
     std::memset(buf, 0, sizeof(buf));
     buf[0] = 'N'; buf[1] = 'B'; buf[2] = 'D'; buf[3] = 'S';
-    putLE32(buf + 4, 2u);
+    putLE32(buf + 4, 3u);
     putLE32(buf + 8, (uint32_t)gActiveSlot);
     uint32_t flags = (audioOn ? 1u : 0u) | (gPref25D ? 2u : 0u) | (gPrefFollowCam ? 4u : 0u);
     putLE32(buf + 12, flags);
@@ -443,7 +457,7 @@ static bool writeAllSaveSlots(bool audioOn) {
     putLE32(buf + 20, 0u);
 
     for (int i = 0; i < SAVE_SLOTS; ++i) {
-        uint8_t* p = buf + 28 + i * 28;
+        uint8_t* p = buf + 28 + i * 32;
         putLE32(p + 0,  gSlots[i].used ? 1u : 0u);
         putLE32(p + 4,  (uint32_t)gSlots[i].stage);
         putLE32(p + 8,  (uint32_t)gSlots[i].maxStage);
@@ -451,6 +465,7 @@ static bool writeAllSaveSlots(bool audioOn) {
         putLE32(p + 16, (uint32_t)gSlots[i].totalWins);
         putLE32(p + 20, (uint32_t)gSlots[i].totalSunk);
         putLE32(p + 24, (uint32_t)gSlots[i].lastTheater);
+        putLE32(p + 28, (uint32_t)(gSlots[i].difficulty & 3u));
     }
     putLE32(buf + 24, 0u);
     uint32_t csum = calcSaveCsumV2(buf, sizeof(buf));
@@ -473,7 +488,7 @@ static bool loadProgress(bool& outAudioOn) {
 
     FILE* f = std::fopen(gSavePath, "rb");
     if (!f) return false;
-    uint8_t buf[112];
+    uint8_t buf[124];
     size_t got = std::fread(buf, 1, sizeof(buf), f);
     std::fclose(f);
     if (got < 28) return false;
@@ -481,7 +496,6 @@ static bool loadProgress(bool& outAudioOn) {
 
     uint32_t ver = getLE32(buf + 4);
     if (ver == 1u && got == 28) {
-        // Automatic seamless migration from v1 single-slot save into Slot 1!
         int st        = (int)getLE32(buf + 8);
         int maxSt     = (int)getLE32(buf + 12);
         int best      = (int)getLE32(buf + 16);
@@ -491,7 +505,7 @@ static bool loadProgress(bool& outAudioOn) {
         if (st < 1) st = 1; else if (st > 100) st = 100;
         if (maxSt < st) maxSt = st; else if (maxSt > 100) maxSt = 100;
         if (best < 0) best = 0;
-        gSlots[0] = {true, st, maxSt, best, (st > 1 ? st - 1 : 0), 0, 0};
+        gSlots[0] = {true, st, maxSt, best, (st > 1 ? st - 1 : 0), 0, 0, (uint8_t)DIFF_NORMAL};
         gActiveSlot = 0;
         outAudioOn = (aud != 0u);
         syncActiveSlotGlobals();
@@ -499,7 +513,45 @@ static bool loadProgress(bool& outAudioOn) {
         return true;
     }
 
-    if (ver != 2u || got != sizeof(buf)) return false;
+    if (ver == 2u && got == 112) {
+        uint32_t storedCsum = getLE32(buf + 24);
+        putLE32(buf + 24, 0u);
+        if (storedCsum != calcSaveCsumV2(buf, 112)) return false;
+        int act = (int)getLE32(buf + 8);
+        if (act < 0 || act >= SAVE_SLOTS) act = 0;
+        gActiveSlot = act;
+        uint32_t flags = getLE32(buf + 12);
+        outAudioOn     = (flags & 1u) != 0u;
+        gPref25D       = (flags & 2u) != 0u;
+        gPrefFollowCam = (flags & 4u) != 0u;
+        bool anyUsed = false;
+        for (int i = 0; i < SAVE_SLOTS; ++i) {
+            const uint8_t* p = buf + 28 + i * 28;
+            bool used = (getLE32(p + 0) != 0u);
+            int st    = (int)getLE32(p + 4);
+            int mx    = (int)getLE32(p + 8);
+            int best  = (int)getLE32(p + 12);
+            int wins  = (int)getLE32(p + 16);
+            int sunk  = (int)getLE32(p + 20);
+            int lth   = (int)getLE32(p + 24);
+            if (st < 1) st = 1; else if (st > 100) st = 100;
+            if (mx < st) mx = st; else if (mx > 100) mx = 100;
+            if (best < 0) best = 0;
+            if (wins < 0) wins = 0;
+            if (sunk < 0) sunk = 0;
+            if (lth < 0 || lth >= MAX_THEATERS) lth = 0;
+            gSlots[i] = {used, st, mx, best, wins, sunk, lth, (uint8_t)DIFF_NORMAL};
+            if (used) anyUsed = true;
+        }
+        if (!gSlots[gActiveSlot].used && anyUsed) {
+            for (int i = 0; i < SAVE_SLOTS; ++i) if (gSlots[i].used) { gActiveSlot = i; break; }
+        }
+        syncActiveSlotGlobals();
+        writeAllSaveSlots(outAudioOn);
+        return anyUsed;
+    }
+
+    if (ver != 3u || got != sizeof(buf)) return false;
     uint32_t storedCsum = getLE32(buf + 24);
     putLE32(buf + 24, 0u);
     if (storedCsum != calcSaveCsumV2(buf, sizeof(buf))) return false;
@@ -514,7 +566,7 @@ static bool loadProgress(bool& outAudioOn) {
 
     bool anyUsed = false;
     for (int i = 0; i < SAVE_SLOTS; ++i) {
-        const uint8_t* p = buf + 28 + i * 28;
+        const uint8_t* p = buf + 28 + i * 32;
         bool used = (getLE32(p + 0) != 0u);
         int st    = (int)getLE32(p + 4);
         int mx    = (int)getLE32(p + 8);
@@ -522,13 +574,14 @@ static bool loadProgress(bool& outAudioOn) {
         int wins  = (int)getLE32(p + 16);
         int sunk  = (int)getLE32(p + 20);
         int lth   = (int)getLE32(p + 24);
+        uint8_t df = (uint8_t)(getLE32(p + 28) & 3u);
         if (st < 1) st = 1; else if (st > 100) st = 100;
         if (mx < st) mx = st; else if (mx > 100) mx = 100;
         if (best < 0) best = 0;
         if (wins < 0) wins = 0;
         if (sunk < 0) sunk = 0;
         if (lth < 0 || lth >= MAX_THEATERS) lth = 0;
-        gSlots[i] = {used, st, mx, best, wins, sunk, lth};
+        gSlots[i] = {used, st, mx, best, wins, sunk, lth, df};
         if (used) anyUsed = true;
     }
     if (!gSlots[gActiveSlot].used && anyUsed) {
@@ -1178,6 +1231,7 @@ struct Missile {
 };
 struct Torpedo { bool active, enemy; int col; float gy; int stopRow; bool hitTarget; };
 struct JetFlight { bool active, enemy; int row; int pendingCols[4]; int pendingCount; float prog; };
+struct FallingBomb { bool active, enemy, isLast; int col, row; float yH, prog; };
 struct SatSweep { bool active, enemy, doneReveal; float prog; };
 struct VisualFx { bool active, onPlayer; int kind; float gx, gy, yH, prog, scale; bool enemyTint; };
 struct SeabedProp { float x, y; int kind; };
@@ -1205,6 +1259,8 @@ struct NavalGame {
 
     uint8_t enemyFog[MAX_GRID][MAX_GRID];
     uint8_t playerHits[MAX_GRID][MAX_GRID];
+    float   enemyBurnDelay[MAX_GRID][MAX_GRID];
+    float   playerBurnDelay[MAX_GRID][MAX_GRID];
 
     int charges[6];
     int enemyCharges[6];
@@ -1233,6 +1289,7 @@ struct NavalGame {
     Missile missiles[MAX_MISSILES];
     Torpedo torps[MAX_TORPS];
     JetFlight jets[MAX_JETS];
+    FallingBomb bombs[MAX_BOMBS];
     SatSweep sat;
     VisualFx fx[MAX_FX];
     SeabedProp props[MAX_PROPS]; int propCount = 0;
@@ -1284,14 +1341,83 @@ struct NavalGame {
         float sideX = -dz / len, sideZ = dx / len;
 
         float curve = m.hasHighGBank ? (fastSin(p * 3.14159f) * 0.56f * m.bankDir) : 0.0f;
-        float baseY = fastSin(p * 3.14159f) * m.arcPeak + 0.16f;
+        float baseY = fastSin(p * 3.14159f) * m.arcPeak + lerpf(0.20f, 0.04f, p);
         if (m.hasSeaSkim && p > 0.62f) {
             float sk = clampf((p - 0.62f) / 0.34f, 0.0f, 1.0f);
-            baseY = lerpf(baseY, 0.24f + fastSin(p * 24.0f) * 0.03f, sk);
+            baseY = lerpf(baseY, lerpf(0.22f, 0.04f, sk) + fastSin(p * 24.0f) * 0.025f, sk);
         }
         outX = bx + sideX * curve;
         outY = baseY;
         outZ = bz + sideZ * curve;
+    }
+
+    int scaleScoreByDiff(int pts) const {
+        if (gDifficulty == DIFF_EASY)    return (pts * 3) / 4;
+        if (gDifficulty == DIFF_HARD)    return (pts * 3) / 2;
+        if (gDifficulty == DIFF_EXTREME) return (pts * 9) / 4;
+        return pts;
+    }
+
+    int maxPlayerHitsPerTurn() const {
+        if (gDifficulty == DIFF_EASY)    return 3; // Up to 2 bonus shots!
+        if (gDifficulty == DIFF_EXTREME) return 1; // Strict 1 shot per turn!
+        return 2;                                  // Standard 1 bonus shot
+    }
+
+    void avoidSunkenShips(float& nx, float& ny, float& ang, float padNorm) const {
+        const Ship* ships = showPlayerOnBot ? playerShips : enemyShips;
+        int sCnt = showPlayerOnBot ? playerShipCount : enemyShipCount;
+        const uint8_t (*board)[MAX_GRID] = showPlayerOnBot ? playerHits : enemyFog;
+        float invN = 1.0f / (float)gridN;
+
+        for (int s = 0; s < sCnt; ++s) {
+            if (ships[s].sinkAnim <= 0.0f && !isShipSunk(ships[s], board)) continue;
+            float x0 = ships[s].c0 * invN - padNorm;
+            float x1 = (ships[s].c0 + (ships[s].horiz ? ships[s].len : 1)) * invN + padNorm;
+            float y0 = ships[s].r0 * invN - padNorm;
+            float y1 = (ships[s].r0 + (ships[s].horiz ? 1 : ships[s].len)) * invN + padNorm;
+            float scx = (x0 + x1) * 0.5f;
+            float scy = (y0 + y1) * 0.5f;
+
+            // 1. Hard exclusion: immediately push outside sunken ship footprint
+            if (nx >= x0 && nx <= x1 && ny >= y0 && ny <= y1) {
+                float dL = nx - x0, dR = x1 - nx, dT = ny - y0, dB = y1 - ny;
+                float m = dL; int side = 0;
+                if (dR < m) { m = dR; side = 1; }
+                if (dT < m) { m = dT; side = 2; }
+                if (dB < m) { m = dB; side = 3; }
+                if (side == 0)      { nx = x0 - 0.008f; ang = 3.14159f + (ny < scy ? -0.35f : 0.35f); }
+                else if (side == 1) { nx = x1 + 0.008f; ang = (ny < scy ? -0.35f : 0.35f); }
+                else if (side == 2) { ny = y0 - 0.008f; ang = -1.5708f + (nx < scx ? -0.35f : 0.35f); }
+                else                { ny = y1 + 0.008f; ang =  1.5708f + (nx < scx ?  0.35f : -0.35f); }
+                nx = clampf(nx, 0.04f, 0.96f);
+                ny = clampf(ny, 0.04f, 0.96f);
+                continue;
+            }
+            // 2. Smooth lookahead steering so underwater animals curve around sunken ships
+            float lx = nx + fastCos(ang) * 0.048f;
+            float ly = ny + fastSin(ang) * 0.048f;
+            if (lx >= x0 && lx <= x1 && ly >= y0 && ly <= y1) {
+                float awayAng = atan2f(ny - scy, nx - scx);
+                ang = awayAng + ((nx + ny > scx + scy) ? 0.55f : -0.55f);
+            }
+        }
+    }
+
+    void repelAllUnderwaterFromSunkenShips() {
+        for (int i = 0; i < MAX_MARINE; ++i) {
+            float pad = (marine[i].species == 0 || marine[i].species == 16) ? 0.105f : 0.080f;
+            avoidSunkenShips(marine[i].x, marine[i].y, marine[i].ang, pad);
+        }
+        for (int i = 0; i < MAX_SCHOOLS; ++i) {
+            avoidSunkenShips(schools[i].x, schools[i].y, schools[i].ang, 0.090f);
+        }
+        for (int i = 0; i < MAX_CRABS; ++i) {
+            if (crabs[i].kind >= 0) avoidSunkenShips(crabs[i].x, crabs[i].y, crabs[i].ang, 0.056f);
+        }
+        for (int i = 0; i < MAX_DOLPHINS; ++i) {
+            if (dolphins[i].jumpT < 0.0f) avoidSunkenShips(dolphins[i].x, dolphins[i].y, dolphins[i].ang, 0.082f);
+        }
     }
 
     void shuffleSessionTheaters() {
@@ -1635,8 +1761,8 @@ struct NavalGame {
         if (hasNight) ensureTex3D(GFX_VFX_SEARCHLIGHT);
 
         // PRIORITY 4: Unlocked Weapons & Tactical Objects
-        if (stage >= 30) ensureTex3D(GFX_OBJ_SEA_MINE);
-        if (stage >= 55) ensureTex3D(GFX_OBJ_SUPPLY_CRATE);
+        if (stage >= 15) ensureTex3D(GFX_OBJ_SEA_MINE);
+        if (stage >= 20) ensureTex3D(GFX_OBJ_SUPPLY_CRATE);
         if (hasSonarUnlocked()) { ensureTex3D(GFX_OBJ_SONAR_BUOY); ensureTex3D(GFX_ENEMY_SONAR_BUOY); ensureTex3D(GFX_VFX_SONAR_WAVE); }
         if (hasTorpedoUnlocked()) { ensureTex3D(GFX_PROJ_TORPEDO); ensureTex3D(GFX_ENEMY_TORPEDO); ensureTex3D(GFX_VFX_TORPEDO_WAKE); }
         if (hasJetsUnlocked()) { ensureTex3D(GFX_VFX_FIGHTER_JET); ensureTex3D(GFX_ENEMY_JET); ensureTex3D(GFX_VFX_JET_CONTRAIL); ensureTex3D(GFX_PROJ_AERIAL_BOMB); ensureTex3D(GFX_ENEMY_AERIAL_BOMB); }
@@ -1728,9 +1854,12 @@ struct NavalGame {
         gridN = gridForStage(stage);
         std::memset(enemyFog, 0, sizeof(enemyFog));
         std::memset(playerHits, 0, sizeof(playerHits));
+        std::memset(enemyBurnDelay, 0, sizeof(enemyBurnDelay));
+        std::memset(playerBurnDelay, 0, sizeof(playerBurnDelay));
         std::memset(missiles, 0, sizeof(missiles));
         std::memset(torps, 0, sizeof(torps));
         std::memset(jets, 0, sizeof(jets));
+        std::memset(bombs, 0, sizeof(bombs));
         std::memset(fx, 0, sizeof(fx));
         sat = {false, false, false, 0.0f};
 
@@ -1739,8 +1868,26 @@ struct NavalGame {
         configureBiomeEcosystem();
 
         featureCount = 0;
-        int minesToPlace = (stage >= 30) ? (2 + (stage % 2)) : 0;
-        int cratesToPlace = (stage >= 55) ? 1 : 0;
+        int minesToPlace = 0;
+        int cratesToPlace = 0;
+        int crateTurns = 7;
+        if (gDifficulty == DIFF_EASY) {
+            minesToPlace  = (stage >= 40) ? 1 : 0;
+            cratesToPlace = (stage >= 55) ? 2 : ((stage >= 20) ? 1 : 0);
+            crateTurns    = 10;
+        } else if (gDifficulty == DIFF_NORMAL) {
+            minesToPlace  = (stage >= 30) ? (2 + (stage % 2)) : 0;
+            cratesToPlace = (stage >= 55) ? 1 : 0;
+            crateTurns    = 7;
+        } else if (gDifficulty == DIFF_HARD) {
+            minesToPlace  = (stage >= 45) ? (3 + (stage % 2)) : ((stage >= 20) ? (2 + (stage % 2)) : 0);
+            cratesToPlace = (stage >= 55) ? 1 : 0;
+            crateTurns    = 5;
+        } else { // DIFF_EXTREME
+            minesToPlace  = (stage >= 40) ? (4 + (stage % 2)) : ((stage >= 15) ? (3 + (stage % 2)) : 0);
+            cratesToPlace = (stage >= 55) ? 1 : 0;
+            crateTurns    = 4;
+        }
         for (int tries = 0; tries < 100 && (minesToPlace > 0 || cratesToPlace > 0) && featureCount < MAX_FEATURES; ++tries) {
             int c = rndInt(gridN), r = rndInt(gridN);
             bool busy = false;
@@ -1748,24 +1895,48 @@ struct NavalGame {
             for (int i = 0; i < featureCount; ++i) if (features[i].c == c && features[i].r == r) busy = true;
             if (busy) continue;
             if (minesToPlace > 0) { features[featureCount++] = {c, r, 0, false, false, 99}; minesToPlace--; }
-            else if (cratesToPlace > 0) { features[featureCount++] = {c, r, 1, false, true, 7}; cratesToPlace--; }
+            else if (cratesToPlace > 0) { features[featureCount++] = {c, r, 1, false, true, crateTurns}; cratesToPlace--; }
         }
 
+        int startCh = (gDifficulty == DIFF_EASY) ? 2 : 1;
         charges[W_CANNON]  = 99;
-        charges[W_SONAR]   = hasSonarUnlocked()     ? 1 : 0;
-        charges[W_TORPEDO] = hasTorpedoUnlocked()   ? 1 : 0;
-        charges[W_SALVO]   = hasSalvoUnlocked()     ? 1 : 0;
-        charges[W_JETS]    = hasJetsUnlocked()      ? 1 : 0;
-        charges[W_SAT]     = hasSatelliteUnlocked() ? 1 : 0;
+        charges[W_SONAR]   = hasSonarUnlocked()     ? startCh : 0;
+        charges[W_TORPEDO] = hasTorpedoUnlocked()   ? startCh : 0;
+        charges[W_SALVO]   = hasSalvoUnlocked()     ? startCh : 0;
+        charges[W_JETS]    = hasJetsUnlocked()      ? startCh : 0;
+        charges[W_SAT]     = hasSatelliteUnlocked() ? startCh : 0;
         activeWeapon = W_CANNON;
 
-        enemyCharges[W_CANNON]  = 99;
-        enemyCharges[W_SONAR]   = (stage >= 76) ? 2 : ((stage >= 60) ? 1 : 0);
-        enemyCharges[W_TORPEDO] = (stage >= 80) ? 2 : ((stage >= 64) ? 1 : 0);
-        enemyCharges[W_SALVO]   = (stage >= 84) ? 2 : ((stage >= 68) ? 1 : 0);
-        enemyCharges[W_JETS]    = (stage >= 88) ? 2 : ((stage >= 72) ? 1 : 0);
-        enemyCharges[W_SAT]     = (stage >= 76) ? 1 : 0;
-        enemySpecialCd = 1;
+        enemyCharges[W_CANNON] = 99;
+        if (gDifficulty == DIFF_EASY) {
+            enemyCharges[W_SONAR]   = (stage >= 70) ? 1 : 0;
+            enemyCharges[W_TORPEDO] = (stage >= 74) ? 1 : 0;
+            enemyCharges[W_SALVO]   = (stage >= 78) ? 1 : 0;
+            enemyCharges[W_JETS]    = (stage >= 82) ? 1 : 0;
+            enemyCharges[W_SAT]     = (stage >= 86) ? 1 : 0;
+            enemySpecialCd = 2;
+        } else if (gDifficulty == DIFF_NORMAL) {
+            enemyCharges[W_SONAR]   = (stage >= 76) ? 2 : ((stage >= 60) ? 1 : 0);
+            enemyCharges[W_TORPEDO] = (stage >= 80) ? 2 : ((stage >= 64) ? 1 : 0);
+            enemyCharges[W_SALVO]   = (stage >= 84) ? 2 : ((stage >= 68) ? 1 : 0);
+            enemyCharges[W_JETS]    = (stage >= 88) ? 2 : ((stage >= 72) ? 1 : 0);
+            enemyCharges[W_SAT]     = (stage >= 76) ? 1 : 0;
+            enemySpecialCd = 1;
+        } else if (gDifficulty == DIFF_HARD) {
+            enemyCharges[W_SONAR]   = (stage >= 60) ? 2 : ((stage >= 40) ? 1 : 0);
+            enemyCharges[W_TORPEDO] = (stage >= 64) ? 2 : ((stage >= 44) ? 1 : 0);
+            enemyCharges[W_SALVO]   = (stage >= 68) ? 2 : ((stage >= 48) ? 1 : 0);
+            enemyCharges[W_JETS]    = (stage >= 72) ? 2 : ((stage >= 52) ? 1 : 0);
+            enemyCharges[W_SAT]     = (stage >= 56) ? 2 : ((stage >= 44) ? 1 : 0);
+            enemySpecialCd = 1;
+        } else { // DIFF_EXTREME
+            enemyCharges[W_SONAR]   = (stage >= 45) ? 3 : ((stage >= 20) ? 2 : 0);
+            enemyCharges[W_TORPEDO] = (stage >= 50) ? 3 : ((stage >= 24) ? 2 : 0);
+            enemyCharges[W_SALVO]   = (stage >= 55) ? 3 : ((stage >= 28) ? 2 : 0);
+            enemyCharges[W_JETS]    = (stage >= 60) ? 2 : ((stage >= 32) ? 1 : 0);
+            enemyCharges[W_SAT]     = (stage >= 36) ? 2 : ((stage >= 24) ? 1 : 0);
+            enemySpecialCd = 0;
+        }
 
         showPlayerOnBot = false; autoReturnEnemy = false; playerTurn = true;
         status = 0; statusLockFrames = 0; enemyDelayFrames = 0; returnDelayFrames = 0;
@@ -1808,6 +1979,7 @@ struct NavalGame {
         for (int i = 0; i < MAX_MISSILES; ++i) if (missiles[i].active) return true;
         for (int i = 0; i < MAX_TORPS; ++i) if (torps[i].active) return true;
         for (int i = 0; i < MAX_JETS; ++i) if (jets[i].active) return true;
+        for (int i = 0; i < MAX_BOMBS; ++i) if (bombs[i].active) return true;
         if (sat.active) return true;
         return false;
     }
@@ -1998,7 +2170,10 @@ struct NavalGame {
             int hitIdx = -1;
             for (int s = 0; s < enemyShipCount; ++s) if (shipContains(enemyShips[s], tc, tr)) { hitIdx = s; break; }
             if (hitIdx >= 0) {
-                if (enemyFog[tr][tc] != 2) totalHits++;
+                if (enemyFog[tr][tc] != 2) {
+                    totalHits++;
+                    enemyBurnDelay[tr][tc] = 0.22f;
+                }
                 enemyFog[tr][tc] = 2;
                 anyHit = true;
                 focusC = tc; focusR = tr;
@@ -2008,9 +2183,10 @@ struct NavalGame {
                     if (enemyShips[hitIdx].sinkAnim == 0.0f) {
                         enemyShips[hitIdx].sinkAnim = 0.01f;
                         gSlots[gActiveSlot].totalSunk++;
+                        repelAllUnderwaterFromSunkenShips();
                     }
                 }
-                score += (sunk ? 250 : 100) * (1 + (hitStreak < 3 ? hitStreak : 3));
+                score += scaleScoreByDiff((sunk ? 250 : 100) * (1 + (hitStreak < 3 ? hitStreak : 3)));
                 if (score > gBestScore) gBestScore = score;
                 spawnFx(false, 0, tc + 0.5f, tr + 0.5f, sunk ? 1.95f : 1.45f, false, 0.22f);
                 spawnFx(false, 4, tc + 0.5f, tr + 0.5f, sunk ? 2.4f : 1.65f, false, 0.05f);
@@ -2060,7 +2236,7 @@ struct NavalGame {
             statusLockFrames = 75;
             enemyDelayFrames = 0;
             returnDelayFrames = 0;
-            score = ((score > 300) ? score : 300) + stage * 30;
+            score = ((score > 300) ? score : 300) + scaleScoreByDiff(stage * 30);
             if (score > gBestScore) gBestScore = score;
             int nextSt = (stage < 100) ? (stage + 1) : 100;
             gSlots[gActiveSlot].totalWins++;
@@ -2110,13 +2286,20 @@ struct NavalGame {
             } else if (fromSpecial) {
                 setTicker(repairedHull ? "CRATE REPAIRED HULL! ENEMY TURN..." : "STRIKE COMPLETE! ENEMY TURN...");
                 startEnemyTurn();
-            } else if (anyHit && turnHits < 2) {
+            } else if (anyHit && turnHits < maxPlayerHitsPerTurn()) {
+                int remBonus = maxPlayerHitsPerTurn() - turnHits;
                 char buf[56];
-                if (sunkShip) std::snprintf(buf, sizeof(buf), "SUNK %s! +1 BONUS SHOT", sunkShip->name);
-                else std::snprintf(buf, sizeof(buf), "DIRECT HIT! STREAK X%d - 1 BONUS SHOT", hitStreak);
+                if (sunkShip) std::snprintf(buf, sizeof(buf), "SUNK %s! +%d BONUS SHOT", sunkShip->name, remBonus);
+                else std::snprintf(buf, sizeof(buf), "DIRECT HIT! STREAK X%d (+%d BONUS)", hitStreak, remBonus);
                 setTicker(buf);
             } else {
-                setTicker(anyCrate && !anyHit ? (repairedHull ? "HULL REPAIRED! ENEMY TURN..." : "CRATE LOOT! ENEMY TURN...") : "DOUBLE HIT! ENEMY RETURNING FIRE...");
+                if (anyCrate && !anyHit) {
+                    setTicker(repairedHull ? "HULL REPAIRED! ENEMY TURN..." : "CRATE LOOT! ENEMY TURN...");
+                } else if (gDifficulty == DIFF_EXTREME) {
+                    setTicker(sunkShip ? "SHIP SUNK! (EXTREME: ENEMY TURN)" : "DIRECT HIT! (EXTREME: ENEMY TURN)");
+                } else {
+                    setTicker("BONUS COMPLETE! ENEMY RETURNING FIRE...");
+                }
                 startEnemyTurn();
             }
         } else {
@@ -2143,13 +2326,17 @@ struct NavalGame {
             int hitIdx = -1;
             for (int s = 0; s < playerShipCount; ++s) if (shipContains(playerShips[s], tc, tr)) { hitIdx = s; break; }
             if (hitIdx >= 0) {
+                if (playerHits[tr][tc] != 2) playerBurnDelay[tr][tc] = 0.22f;
                 playerHits[tr][tc] = 2;
                 anyHit = true;
                 hitShip = &playerShips[hitIdx];
                 bool sunk = isShipSunk(playerShips[hitIdx], playerHits);
                 if (sunk) {
                     sunkShip = &playerShips[hitIdx];
-                    if (playerShips[hitIdx].sinkAnim == 0.0f) playerShips[hitIdx].sinkAnim = 0.01f;
+                    if (playerShips[hitIdx].sinkAnim == 0.0f) {
+                        playerShips[hitIdx].sinkAnim = 0.01f;
+                        repelAllUnderwaterFromSunkenShips();
+                    }
                 }
                 spawnFx(true, 0, tc + 0.5f, tr + 0.5f, sunk ? 1.85f : 1.35f, false, 0.22f);
                 spawnFx(true, 4, tc + 0.5f, tr + 0.5f, 1.5f, true, 0.05f);
@@ -2221,9 +2408,20 @@ struct NavalGame {
         if (enemySpecialCd > 0) enemySpecialCd--;
 
         int shotCnt = 1;
-        if (stage >= 10 && (enemyTurnNum % 5 == 0)) shotCnt = 3;
-        else if (stage >= 7 && (enemyTurnNum % 2 == 0)) shotCnt = 2;
-        else if (stage >= 3 && (enemyTurnNum % 3 == 0)) shotCnt = 2;
+        if (gDifficulty == DIFF_EASY) {
+            if (stage >= 40 && (enemyTurnNum % 3 == 0)) shotCnt = 2;
+            else if (stage >= 15 && (enemyTurnNum % 4 == 0)) shotCnt = 2;
+        } else if (gDifficulty == DIFF_NORMAL) {
+            if (stage >= 10 && (enemyTurnNum % 5 == 0)) shotCnt = 3;
+            else if (stage >= 7 && (enemyTurnNum % 2 == 0)) shotCnt = 2;
+            else if (stage >= 3 && (enemyTurnNum % 3 == 0)) shotCnt = 2;
+        } else if (gDifficulty == DIFF_HARD) {
+            if (stage >= 8 && (enemyTurnNum % 3 == 0)) shotCnt = 3;
+            else if (stage >= 15 || (stage >= 2 && (enemyTurnNum % 2 == 0))) shotCnt = 2;
+        } else { // DIFF_EXTREME
+            if (stage >= 8 && (enemyTurnNum % 2 == 0)) shotCnt = 3;
+            else if (stage >= 4 || (enemyTurnNum % 2 == 0)) shotCnt = 2;
+        }
 
         bool forbidden[MAX_GRID][MAX_GRID] = {};
         bool sunkCell[MAX_GRID][MAX_GRID] = {};
@@ -2287,19 +2485,22 @@ struct NavalGame {
                 }
             }
         }
+        int parityBonus = (gDifficulty == DIFF_EASY) ? 0 : ((gDifficulty == DIFF_NORMAL) ? 4 : ((gDifficulty == DIFF_HARD) ? 9 : 16));
         for (int r = 0; r < gridN; ++r) for (int c = 0; c < gridN; ++c) {
             if (forbidden[r][c]) heat[r][c] = 0;
             else {
                 if (playerHits[r][c] == 3) heat[r][c] += 220;
-                if (activeHits == 0 && minRemLen >= 2 && ((c + r) % minRemLen) == 0) heat[r][c] += 4;
+                if (activeHits == 0 && minRemLen >= 2 && ((c + r) % minRemLen) == 0) heat[r][c] += parityBonus;
             }
         }
 
-        if (enemySpecialCd <= 0 && stage >= 60 && enemyTurnNum >= 2) {
-            float wChance = 0.36f + fminf(0.32f, (stage - 60) * 0.025f);
+        int aiSpecUnlock = (gDifficulty == DIFF_EASY) ? 70 : ((gDifficulty == DIFF_NORMAL) ? 60 : ((gDifficulty == DIFF_HARD) ? 40 : 20));
+        if (enemySpecialCd <= 0 && stage >= aiSpecUnlock && enemyTurnNum >= 2) {
+            float baseW = (gDifficulty == DIFF_EASY) ? 0.22f : ((gDifficulty == DIFF_NORMAL) ? 0.36f : ((gDifficulty == DIFF_HARD) ? 0.50f : 0.68f));
+            float wChance = baseW + fminf(0.28f, (stage - aiSpecUnlock) * 0.022f);
             if (rndF() < wChance) {
                 auto showFleetForEnemySpecial = [&]() {
-                    enemySpecialCd = 2;
+                    enemySpecialCd = (gDifficulty == DIFF_EASY) ? 3 : ((gDifficulty == DIFF_NORMAL) ? 2 : 1);
                     playRadioCat(RC_ALERT, 3, 122);
                     if (!showPlayerOnBot) { autoReturnEnemy = true; showPlayerOnBot = true; }
                     alertFlash = 1.0f;
@@ -2410,6 +2611,9 @@ struct NavalGame {
         }
 
         float optimalProb = 0.72f + fminf(0.26f, (stage - 1) * 0.032f);
+        if (gDifficulty == DIFF_EASY)         optimalProb = 0.38f + fminf(0.24f, (stage - 1) * 0.015f);
+        else if (gDifficulty == DIFF_HARD)    optimalProb = 0.90f + fminf(0.09f, (stage - 1) * 0.018f);
+        else if (gDifficulty == DIFF_EXTREME) optimalProb = 0.99f;
         bool picked[MAX_GRID][MAX_GRID] = {};
         int launched = 0;
         for (int sh = 0; sh < shotCnt; ++sh) {
@@ -2418,7 +2622,11 @@ struct NavalGame {
                 if (!picked[r][c] && (playerHits[r][c] == 0 || playerHits[r][c] == 3) && heat[r][c] > maxV) maxV = heat[r][c];
             }
             bool useSmart = (rndF() < optimalProb) && (maxV > 0);
-            int thresh = (stage >= 6) ? (maxV * 94) / 100 : (maxV * 85) / 100;
+            int threshPct = (stage >= 6) ? 94 : 85;
+            if (gDifficulty == DIFF_EASY)         threshPct = 68;
+            else if (gDifficulty == DIFF_HARD)    threshPct = 96;
+            else if (gDifficulty == DIFF_EXTREME) threshPct = 99;
+            int thresh = (maxV * threshPct) / 100;
             int bc = -1, br = -1, ties = 0;
             for (int r = 0; r < gridN; ++r) for (int c = 0; c < gridN; ++c) {
                 if (picked[r][c] || (playerHits[r][c] != 0 && playerHits[r][c] != 3)) continue;
@@ -2851,12 +3059,12 @@ struct NavalGame {
                     gCam.cloudWash = 0.95f;
                 }
             }
-            if (m.hasFlares && !m.didFlares && m.prog >= 0.58f) {
+            // Decoy chaff/flares ONLY in cinematic Follow-Cam, offset in mid-air near missile (NEVER burning on target cell pre-impact!)
+            if (m.hasFlares && !m.didFlares && m.prog >= 0.62f &&
+                gCam.mode == CAM_MISSILE_FOLLOW && gCam.trackMissileIdx == i) {
                 m.didFlares = true;
-                spawnFx(m.enemy, 7, m.tx, m.ty, 1.35f, m.enemy, 0.42f);
-                if (gCam.mode == CAM_MISSILE_FOLLOW && gCam.trackMissileIdx == i) {
-                    playSynth(fbCrate, sizeof(fbCrate), 14500, 74);
-                }
+                spawnFx(m.enemy, 7, mgx + 0.48f * m.bankDir, mgy, 0.95f, m.enemy, fmaxf(0.45f, my));
+                playSynth(fbCrate, sizeof(fbCrate), 14500, 74);
             }
             if (m.hasSeaSkim && m.prog >= 0.70f && !m.didSkimFx) {
                 m.didSkimFx = true;
@@ -2927,6 +3135,13 @@ struct NavalGame {
             }
         }
 
+        for (int r = 0; r < gridN; ++r) {
+            for (int c = 0; c < gridN; ++c) {
+                if (enemyBurnDelay[r][c] > 0.0f)  enemyBurnDelay[r][c]  = fmaxf(0.0f, enemyBurnDelay[r][c]  - dt);
+                if (playerBurnDelay[r][c] > 0.0f) playerBurnDelay[r][c] = fmaxf(0.0f, playerBurnDelay[r][c] - dt);
+            }
+        }
+
         for (int i = 0; i < MAX_JETS; ++i) {
             if (!jets[i].active) continue;
             jets[i].prog += dt * 1.15f;
@@ -2941,12 +3156,33 @@ struct NavalGame {
                     for (int m = 0; m < jets[i].pendingCount; ++m) if (jets[i].pendingCols[m] >= 0) rem++;
                     int tr = jets[i].row;
                     if (status != 0) { jets[i].active = false; break; }
-                    spawnFx(jets[i].enemy, 12, col + 0.5f, tr + 0.5f, 1.0f, jets[i].enemy, 1.15f);
-                    if (jets[i].enemy) resolveEnemyImpacts(&col, &tr, 1, rem == 0);
-                    else resolvePlayerImpacts(&col, &tr, 1, rem == 0, false, rem > 0);
+                    for (int b = 0; b < MAX_BOMBS; ++b) {
+                        if (!bombs[b].active) {
+                            bombs[b] = {true, jets[i].enemy, (rem == 0), col, tr, 1.18f, 0.0f};
+                            break;
+                        }
+                    }
                 }
             }
             if (jets[i].prog >= 1.15f) jets[i].active = false;
+        }
+
+        for (int b = 0; b < MAX_BOMBS; ++b) {
+            if (!bombs[b].active) continue;
+            bombs[b].prog += dt * 3.10f;
+            float p = clampf(bombs[b].prog, 0.0f, 1.0f);
+            bombs[b].yH = lerpf(1.18f, 0.04f, p * p);
+            if (bombs[b].prog >= 1.0f) {
+                int bc = bombs[b].col, br = bombs[b].row;
+                bool be = bombs[b].enemy, bLast = bombs[b].isLast;
+                bombs[b].active = false;
+                if (status != 0) continue;
+                bool moreBombs = false;
+                for (int j = 0; j < MAX_BOMBS; ++j) if (bombs[j].active && bombs[j].enemy == be) { moreBombs = true; break; }
+                bool endTurn = bLast && !moreBombs;
+                if (be) resolveEnemyImpacts(&bc, &br, 1, endTurn);
+                else resolvePlayerImpacts(&bc, &br, 1, endTurn, false, !endTurn);
+            }
         }
 
         if (sat.active) {
@@ -3003,21 +3239,29 @@ struct NavalGame {
             marine[i].ang += fastSin(timeSec * 0.65f + marine[i].phase) * 0.30f * dt;
             marine[i].x += fastCos(marine[i].ang) * marine[i].spd * dt;
             marine[i].y += fastSin(marine[i].ang) * marine[i].spd * dt;
-            if (marine[i].x < 0.05f || marine[i].x > 0.95f) marine[i].ang = 3.14159f - marine[i].ang;
-            if (marine[i].y < 0.05f || marine[i].y > 0.95f) marine[i].ang = -marine[i].ang;
+            if (marine[i].x < 0.05f || marine[i].x > 0.95f) { marine[i].x = clampf(marine[i].x, 0.05f, 0.95f); marine[i].ang = 3.14159f - marine[i].ang; }
+            if (marine[i].y < 0.05f || marine[i].y > 0.95f) { marine[i].y = clampf(marine[i].y, 0.05f, 0.95f); marine[i].ang = -marine[i].ang; }
+            float pad = (marine[i].species == 0 || marine[i].species == 16) ? 0.105f : 0.080f;
+            avoidSunkenShips(marine[i].x, marine[i].y, marine[i].ang, pad);
         }
         for (int i = 0; i < MAX_SCHOOLS; ++i) {
             schools[i].ang += fastSin(timeSec * 0.85f + schools[i].phase) * 0.45f * dt;
             schools[i].x += fastCos(schools[i].ang) * schools[i].spd * dt;
             schools[i].y += fastSin(schools[i].ang) * schools[i].spd * dt;
-            if (schools[i].x < 0.08f || schools[i].x > 0.92f) schools[i].ang = 3.14159f - schools[i].ang;
-            if (schools[i].y < 0.08f || schools[i].y > 0.92f) schools[i].ang = -schools[i].ang;
+            if (schools[i].x < 0.08f || schools[i].x > 0.92f) { schools[i].x = clampf(schools[i].x, 0.08f, 0.92f); schools[i].ang = 3.14159f - schools[i].ang; }
+            if (schools[i].y < 0.08f || schools[i].y > 0.92f) { schools[i].y = clampf(schools[i].y, 0.08f, 0.92f); schools[i].ang = -schools[i].ang; }
+            avoidSunkenShips(schools[i].x, schools[i].y, schools[i].ang, 0.090f);
         }
         for (int i = 0; i < MAX_CRABS; ++i) {
             if (crabs[i].kind < 0) continue;
             crabs[i].x += fastCos(crabs[i].ang) * crabs[i].spd * dt;
             crabs[i].y += fastSin(crabs[i].ang) * crabs[i].spd * dt;
-            if (crabs[i].x < 0.10f || crabs[i].x > 0.90f || crabs[i].y < 0.10f || crabs[i].y > 0.90f) crabs[i].ang += 2.4f;
+            if (crabs[i].x < 0.10f || crabs[i].x > 0.90f || crabs[i].y < 0.10f || crabs[i].y > 0.90f) {
+                crabs[i].x = clampf(crabs[i].x, 0.10f, 0.90f);
+                crabs[i].y = clampf(crabs[i].y, 0.10f, 0.90f);
+                crabs[i].ang += 2.4f;
+            }
+            avoidSunkenShips(crabs[i].x, crabs[i].y, crabs[i].ang, 0.056f);
         }
         for (int i = 0; i < MAX_BIRDS; ++i) {
             birds[i].wing += dt * 11.0f;
@@ -3030,8 +3274,9 @@ struct NavalGame {
                 if (dolphins[i].jumpT < 0.0f) {
                     dolphins[i].x += fastCos(dolphins[i].ang) * dolphins[i].spd * dt;
                     dolphins[i].y += fastSin(dolphins[i].ang) * dolphins[i].spd * dt;
-                    if (dolphins[i].x < 0.12f || dolphins[i].x > 0.88f) dolphins[i].ang = 3.14159f - dolphins[i].ang;
-                    if (dolphins[i].y < 0.12f || dolphins[i].y > 0.88f) dolphins[i].ang = -dolphins[i].ang;
+                    if (dolphins[i].x < 0.12f || dolphins[i].x > 0.88f) { dolphins[i].x = clampf(dolphins[i].x, 0.12f, 0.88f); dolphins[i].ang = 3.14159f - dolphins[i].ang; }
+                    if (dolphins[i].y < 0.12f || dolphins[i].y > 0.88f) { dolphins[i].y = clampf(dolphins[i].y, 0.12f, 0.88f); dolphins[i].ang = -dolphins[i].ang; }
+                    avoidSunkenShips(dolphins[i].x, dolphins[i].y, dolphins[i].ang, 0.082f);
                     dolphins[i].cd -= dt * (gCam.zoom > 1.3f ? 1.5f : 1.0f);
                     if (dolphins[i].cd <= 0.0f) {
                         dolphins[i].jumpT = 0.01f;
@@ -3311,7 +3556,7 @@ static void hudText(float px, float py, const char* s, u8 r, u8 g, u8 b, float s
 // MAIN HARDWARE 3D SCENE RENDERER (BOTTOM TOUCH SCREEN @ 60 FPS!)
 // =========================================================================
 enum AppState { APP_MENU = 0, APP_PLAYING, APP_PAUSE };
-enum MenuPage { MP_MAIN = 0, MP_SLOTS, MP_STAGE_SELECT, MP_OPTIONS, MP_GUIDE };
+enum MenuPage { MP_MAIN = 0, MP_SLOTS, MP_STAGE_SELECT, MP_OPTIONS, MP_GUIDE, MP_DIFFICULTY };
 enum MainMenuAction { MMA_PLAY = 0, MMA_SLOTS, MMA_STAGE_BIOME, MMA_OPTIONS, MMA_GUIDE };
 
 static constexpr int STAGE_SELECT_UNLOCK_STAGE = 70;
@@ -3339,6 +3584,8 @@ struct MenuCtrl {
     int  pickStage = 1;
     int  pickTheater = -1;
     bool freeSkirmish = false;
+    int  pendingNewSlot = 0;
+    Difficulty pickDiff = DIFF_NORMAL;
     int  saveFlashFrames = 0;
     int  pauseSel = 0;
     float menuTime = 0.0f;
@@ -3411,6 +3658,23 @@ static void render3DBottomScreen() {
         }
     }
 
+    const Ship* ships = isPlayerBoard ? G.playerShips : G.enemyShips;
+    int sCnt = isPlayerBoard ? G.playerShipCount : G.enemyShipCount;
+    const uint8_t (*board)[MAX_GRID] = isPlayerBoard ? G.playerHits : G.enemyFog;
+
+    // Strict sunken-ship overlap guard so underwater animals NEVER render underneath a sunken ship model!
+    auto overlapsSunkenShip = [&](float wx, float wz, float padW, float padH) -> bool {
+        for (int s = 0; s < sCnt; ++s) {
+            if (ships[s].sinkAnim <= 0.0f && !G.isShipSunk(ships[s], board)) continue;
+            float sx0 = G.gridToWorldX((float)ships[s].c0) - padW;
+            float sx1 = G.gridToWorldX((float)(ships[s].c0 + (ships[s].horiz ? ships[s].len : 1))) + padW;
+            float sz0 = G.gridToWorldZ((float)ships[s].r0) - padH;
+            float sz1 = G.gridToWorldZ((float)(ships[s].r0 + (ships[s].horiz ? 1 : ships[s].len))) + padH;
+            if (wx >= sx0 && wx <= sx1 && wz >= sz0 && wz <= sz1) return true;
+        }
+        return false;
+    };
+
     // LAYER 1: Seabed Props & Crabs (distinct POLY_IDs so they never clip each other!)
     for (int i = 0; i < G.propCount; ++i) {
         float wxp = -BOARD_HALF + G.props[i].x * BOARD_SPAN;
@@ -3422,17 +3686,19 @@ static void render3DBottomScreen() {
         if (G.crabs[i].kind < 0) continue;
         float wxc = -BOARD_HALF + G.crabs[i].x * BOARD_SPAN;
         float wzc = -BOARD_HALF + G.crabs[i].y * BOARD_SPAN;
+        if (overlapsSunkenShip(wxc, wzc, 0.24f, 0.24f)) continue;
         GfxId cid = (G.crabs[i].kind == 2) ? GFX_WILDLIFE_NAUTILUS : ((G.crabs[i].kind == 1) ? GFX_WILDLIFE_LOBSTER : GFX_WILDLIFE_CRAB);
         drawFlatQuad3D(cid, wxc, -0.29f, wzc, 0.42f, 0.42f, -G.crabs[i].ang, 28, 3, ambR, ambG, ambB);
     }
 
-    // LAYER 2: Underwater Fish Schools & 22 Marine Wildlife Species (vivid beneath translucent sea!)
+    // LAYER 2: Underwater Fish Schools & 22 Marine Wildlife Species (steer around sunken wrecks!)
     int f4 = ((int)(G.timeSec * 5.0f)) & 3;
     for (int i = 0; i < MAX_SCHOOLS; ++i) {
         float ang = G.schools[i].ang;
         for (int m = 0; m < MAX_FISH_PER_SCHOOL; ++m) {
             float fx = -BOARD_HALF + G.schools[i].x * BOARD_SPAN + ((m - 2) * 0.17f) + fastSin(G.timeSec * 3.0f + m) * 0.06f;
             float fz = -BOARD_HALF + G.schools[i].y * BOARD_SPAN + ((m & 1) ? 0.14f : -0.14f);
+            if (overlapsSunkenShip(fx, fz, 0.20f, 0.20f)) continue;
             GfxId fid = fishGfxFor(G.schools[i].kind, ((f4 + m) & 1) ? 1 : 2);
             drawFlatQuad3D(fid, fx, -0.20f, fz, 0.34f, 0.18f, -ang, 27, 4 + ((i + m) & 1), ambR, ambG, ambB);
         }
@@ -3442,6 +3708,7 @@ static void render3DBottomScreen() {
         float mz = -BOARD_HALF + G.marine[i].y * BOARD_SPAN;
         float w = (G.marine[i].species == 0 || G.marine[i].species == 16) ? 1.15f : 0.80f;
         float h = (G.marine[i].species == 0 || G.marine[i].species == 16) ? 0.62f : 0.46f;
+        if (overlapsSunkenShip(mx, mz, w * 0.48f, w * 0.48f)) continue;
         GfxId wid = wildlifeGfxFor(G.marine[i].species, (f4 + i) & 3);
         drawFlatQuad3D(wid, mx + 0.08f, -0.33f, mz + 0.10f, w * 0.92f, h * 0.92f, -G.marine[i].ang, 10, 6, 8, 22, 38);
         drawFlatQuad3D(wid, mx, -0.14f, mz, w, h, -G.marine[i].ang, 28, 7 + (i & 3), ambR, ambG, ambB);
@@ -3453,6 +3720,7 @@ static void render3DBottomScreen() {
             if (G.dolphins[i].jumpT >= 0.0f) continue;
             float dx = -BOARD_HALF + G.dolphins[i].x * BOARD_SPAN;
             float dz = -BOARD_HALF + G.dolphins[i].y * BOARD_SPAN;
+            if (overlapsSunkenShip(dx, dz, 0.42f, 0.42f)) continue;
             drawFlatQuad3D(DSWIM[f4], dx + 0.06f, -0.32f, dz + 0.08f, 0.76f, 0.38f, -G.dolphins[i].ang, 10, 6, 8, 22, 38);
             drawFlatQuad3D(DSWIM[f4], dx, -0.10f, dz, 0.84f, 0.42f, -G.dolphins[i].ang, 29, 11 + (i & 1), ambR, ambG, ambB);
         }
@@ -3516,10 +3784,6 @@ static void render3DBottomScreen() {
                        1.25f, 0.72f, -G.vessel.ang, 15, 23, 255, 248, 205);
     }
     drawFlatQuad3D(VESSELS[G.vessel.kind % 11], vwx, 0.045f, vwz, 0.96f, 0.48f, -G.vessel.ang, 31, 0, ambR, ambG, ambB);
-
-    const Ship* ships = isPlayerBoard ? G.playerShips : G.enemyShips;
-    int sCnt = isPlayerBoard ? G.playerShipCount : G.enemyShipCount;
-    const uint8_t (*board)[MAX_GRID] = isPlayerBoard ? G.playerHits : G.enemyFog;
 
     for (int i = 0; i < sCnt; ++i) {
         bool sunk = G.isShipSunk(ships[i], board);
@@ -3587,12 +3851,15 @@ static void render3DBottomScreen() {
                     drawColorFlatQuad3D(cx, 0.025f, cz, cs * 0.34f, cs * 0.34f, 22, 7, 190, 238, 255);
                 }
             } else if (st == 2) {
+                float bDelay = isPlayerBoard ? G.playerBurnDelay[r][c] : G.enemyBurnDelay[r][c];
                 bool submerged = false;
                 for (int s = 0; s < sCnt; ++s)
                     if (G.shipContains(ships[s], c, r) && G.isShipSunk(ships[s], board) && ships[s].sinkAnim > 0.78f) submerged = true;
                 if (!submerged) {
-                    drawTiltedQuad3D(FIRE4[(fireIdx + c + r) & 3], cx, 0.24f, cz, cs * 0.85f, cs * 0.92f,
-                                     gCam.mode25D ? -38.0f : -75.0f, 0.0f, 0.0f, 28, 9, 255, 245, 220);
+                    if (bDelay <= 0.0f) {
+                        drawTiltedQuad3D(FIRE4[(fireIdx + c + r) & 3], cx, 0.24f, cz, cs * 0.85f, cs * 0.92f,
+                                         gCam.mode25D ? -38.0f : -75.0f, 0.0f, 0.0f, 28, 9, 255, 245, 220);
+                    }
                 } else {
                     drawFlatQuad3D(GFX_VFX_BUBBLE_CLUSTER, cx, 0.03f, cz, cs * 0.62f, cs * 0.62f, 0.0f, 18, 7, 200, 245, 255);
                 }
@@ -3746,6 +4013,16 @@ static void render3DBottomScreen() {
         float wzj = G.gridToWorldZ(G.jets[i].row + 0.5f);
         drawFlatQuad3D(GFX_VFX_JET_CONTRAIL, wxj + (G.jets[i].enemy ? 0.85f : -0.85f), 1.32f, wzj, 1.35f, 0.42f, 0.0f, 18, 13, 240, 250, 255, G.jets[i].enemy);
         drawFlatQuad3D(G.jets[i].enemy ? GFX_ENEMY_JET : GFX_VFX_FIGHTER_JET, wxj, 1.38f, wzj, 1.30f, 1.10f, 0.0f, 30, 14, 255, 255, 255, G.jets[i].enemy);
+    }
+
+    for (int b = 0; b < MAX_BOMBS; ++b) {
+        if (!G.bombs[b].active || G.bombs[b].enemy != isPlayerBoard) continue;
+        float bx = G.gridToWorldX(G.bombs[b].col + 0.5f);
+        float bz = G.gridToWorldZ(G.bombs[b].row + 0.5f);
+        float shSz = lerpf(0.14f, 0.34f, clampf(G.bombs[b].prog, 0.0f, 1.0f));
+        drawColorFlatQuad3D(bx, 0.025f, bz, shSz, shSz, 14, 30, 6, 14, 24);
+        drawBillboard3D(G.bombs[b].enemy ? GFX_ENEMY_AERIAL_BOMB : GFX_PROJ_AERIAL_BOMB,
+                        bx, G.bombs[b].yH, bz, 0.46f, 0.26f, -1.5708f, 30, 34, 255, 245, 235);
     }
 
     if (G.sat.active && G.sat.enemy == isPlayerBoard) {
@@ -4160,8 +4437,10 @@ static void renderTopScreen() {
     drawText(fbTop, 178, 115, line, rgb8(255, 102, 118));
 
     fillRect(fbTop, 178, 124, 70, 1, rgb8(36, 78, 114));
-    drawText(fbTop, 178, 129, "L/R:ZOOM +/-", rgb8(120, 235, 255));
-    drawText(fbTop, 178, 138, "X:BOARD B:CAM", rgb8(150, 180, 205));
+    static const u16 DIFF_COL15[4] = { rgb8(85, 240, 175), rgb8(120, 228, 255), rgb8(255, 198, 78), rgb8(255, 88, 108) };
+    std::snprintf(line, sizeof(line), "DIFF:%s", DIFF_SHORT[(int)gDifficulty & 3]);
+    drawText(fbTop, 178, 129, line, DIFF_COL15[(int)gDifficulty & 3]);
+    drawText(fbTop, 178, 138, "L/R:ZOOM X:MAP", rgb8(150, 180, 205));
     drawText(fbTop, 178, 147, gAudioOn ? "Y:SFX ON" : "Y:SFX OFF", gAudioOn ? rgb8(90, 235, 170) : rgb8(220, 90, 90));
     drawText(fbTop, 178, 156, "START:PAUSE", rgb8(150, 180, 205));
     drawText(fbTop, 178, 165, gFatOk ? "AUTO-SAVE ON" : "SAVE:NO SD", gFatOk ? rgb8(80, 235, 175) : rgb8(190, 160, 95));
@@ -4220,6 +4499,7 @@ static bool handleHudTouch(int tx, int ty) {
         if (idx < 0 || idx > 6) return true;
         if (idx == 6) {
             G.showPlayerOnBot = !G.showPlayerOnBot;
+            G.repelAllUnderwaterFromSunkenShips();
             playSynth(fbCrate, sizeof(fbCrate), 13000, 60);
         } else if (idx == 5) {
             if (G.hasSatelliteUnlocked()) G.triggerSatellite();
@@ -4281,7 +4561,7 @@ static void applyUserPrefsToCam() {
     gCam.followEnabled = gPrefFollowCam;
 }
 
-static void launchBattleFromMenu(int slotIdx, int stageNum, int forcedTheater, bool isNewSlot, bool asSkirmish = false) {
+static void launchBattleFromMenu(int slotIdx, int stageNum, int forcedTheater, bool isNewSlot, bool asSkirmish = false, Difficulty newDiff = DIFF_NORMAL) {
     if (slotIdx >= 0 && slotIdx < SAVE_SLOTS) gActiveSlot = slotIdx;
     if (!isStageBiomeSelectUnlocked()) {
         asSkirmish = false;
@@ -4295,10 +4575,12 @@ static void launchBattleFromMenu(int slotIdx, int stageNum, int forcedTheater, b
         gSlots[gActiveSlot].bestScore = 0;
         gSlots[gActiveSlot].totalWins = 0;
         gSlots[gActiveSlot].totalSunk = 0;
+        gSlots[gActiveSlot].difficulty = (uint8_t)newDiff;
     } else if (!gSlots[gActiveSlot].used) {
         gSlots[gActiveSlot].used = true;
         gSlots[gActiveSlot].stage = stageNum;
         gSlots[gActiveSlot].maxStage = stageNum;
+        gSlots[gActiveSlot].difficulty = (uint8_t)newDiff;
     }
     syncActiveSlotGlobals();
     applyUserPrefsToCam();
@@ -4429,7 +4711,7 @@ static void renderMenuOverlay3D() {
 
             char hdr[36], sub[40], thLine[36];
             if (s.used) {
-                std::snprintf(hdr, sizeof(hdr), "SLOT %d%s  STG %d", i + 1, (i == gActiveSlot ? " *" : ""), s.stage);
+                std::snprintf(hdr, sizeof(hdr), "SL%d%s S%d %s", i + 1, (i == gActiveSlot ? "*" : ""), s.stage, DIFF_SHORT[s.difficulty & 3]);
                 std::snprintf(sub, sizeof(sub), "MAX:%d  BEST:%d  W:%d", s.maxStage, s.bestScore, s.totalWins);
                 std::snprintf(thLine, sizeof(thLine), "%s", THEATERS[s.lastTheater % MAX_THEATERS].name);
                 hudText(17.0f, cy + 5.0f,  hdr, 255, 232, 110, 1.0f, 2.95f);
@@ -4574,6 +4856,49 @@ static void renderMenuOverlay3D() {
         return;
     }
 
+    if (M.page == MP_DIFFICULTY) {
+        char hdrD[36];
+        std::snprintf(hdrD, sizeof(hdrD), "SELECT DIFFICULTY (SL%d)", M.pendingNewSlot + 1);
+        hudText(6.0f, 6.0f, hdrD, 255, 224, 102, 1.0f, 2.95f);
+
+        const char* dTitles[4] = {
+            "EASY    - CADET",
+            "NORMAL  - CAPTAIN",
+            "HARD    - ADMIRAL",
+            "EXTREME - LEGEND"
+        };
+        const char* dSubs[4] = {
+            "AI:LOW  +2 BONUS  MORE CRATES  0.75X",
+            "AI:STD  +1 BONUS  BALANCED     1.00X",
+            "AI:HIGH  SALVOS   SMART S40+   1.50X",
+            "AI:ELITE NO BONUS SMART S20+   2.25X"
+        };
+        const u8 dr[4] = {  72,  95, 255, 255 };
+        const u8 dg[4] = { 242, 222, 196,  86 };
+        const u8 db[4] = { 175, 255,  72, 108 };
+
+        for (int i = 0; i < 4; ++i) {
+            float by = 24.0f + i * 29.0f;
+            bool sel = ((int)M.pickDiff == i);
+            hudRect(10.0f, by, 236.0f, 25.0f,
+                    sel ? 18 : 8, sel ? 52 : 22, sel ? 78 : 38,
+                    sel ? 29 : 24, 21 + (i & 1), 2.70f);
+            hudBorder(10.0f, by, 236.0f, 25.0f,
+                      sel ? dr[i] : 44, sel ? dg[i] : 96, sel ? db[i] : 138, 2.75f);
+            hudRect(11.0f, by + 2.0f, 3.0f, 21.0f, dr[i], dg[i], db[i], 31, 22, 2.78f);
+            if (sel) hudText(18.0f, by + 4.0f, ">", dr[i], dg[i], db[i], 1.0f, 2.95f);
+            hudText(26.0f, by + 4.0f, dTitles[i], sel ? 255 : dr[i], sel ? 255 : dg[i], sel ? 255 : db[i], 1.0f, 2.95f);
+            hudText(26.0f, by + 15.0f, dSubs[i], sel ? 225 : 168, sel ? 242 : 198, sel ? 255 : 220, 1.0f, 2.95f);
+        }
+
+        hudRect(24.0f, 143.0f, 208.0f, 25.0f, 18, 74, 62, 30, 22, 2.74f);
+        hudBorder(24.0f, 143.0f, 208.0f, 25.0f, 80, 250, 185, 2.78f);
+        hudText(56.0f, 152.0f, "START CAMPAIGN - LAUNCH!", 255, 240, 115, 1.15f, 2.95f);
+
+        hudText(10.0f, 180.0f, "TAP LEVEL TO SELECT  A/LAUNCH: START", 175, 220, 245, 1.0f, 2.95f);
+        return;
+    }
+
     hudText(6.0f, 6.0f, "CONTROLS + ARSENAL GUIDE", 125, 232, 255, 1.0f, 2.95f);
 
     hudRect(10.0f, 24.0f, 236.0f, 68.0f, 8, 22, 38, 28, 21, 2.70f);
@@ -4604,8 +4929,8 @@ static void renderPauseOverlay3D() {
 
     hudText(92.0f, 29.0f, "BATTLE PAUSED", 255, 232, 105, 1.4f, 3.45f);
     char sub[32];
-    std::snprintf(sub, sizeof(sub), "SLOT %d  STAGE %d", gActiveSlot + 1, G.stage);
-    hudText(96.0f, 43.0f, sub, 135, 225, 255, 1.0f, 3.45f);
+    std::snprintf(sub, sizeof(sub), "SL%d  STG %d  %s", gActiveSlot + 1, G.stage, DIFF_SHORT[(int)gDifficulty & 3]);
+    hudText(86.0f, 43.0f, sub, 135, 225, 255, 1.0f, 3.45f);
 
     const char* items[4] = {
         "RESUME BATTLE",
@@ -4689,6 +5014,35 @@ static void renderTopMenuScreen() {
         std::snprintf(buf, sizeof(buf), "STORAGE     : %s", gFatOk ? "SD AUTO-SAVE" : "RAM SESSION");
         drawText(fbTop, 11, 148, buf, gFatOk ? rgb8(85, 245, 180) : rgb8(245, 200, 95));
         drawText(fbTop, 11, 161, "ALL SETTINGS AUTO-SAVED", rgb8(140, 185, 215));
+    } else if (M.page == MP_DIFFICULTY) {
+        int d = (int)M.pickDiff & 3;
+        static const u16 DC15[4] = { rgb8(85, 242, 175), rgb8(120, 228, 255), rgb8(255, 200, 78), rgb8(255, 92, 112) };
+        std::snprintf(buf, sizeof(buf), "%s (%s)", DIFF_NAME[d], DIFF_RANK[d]);
+        drawText(fbTop, 11, 50, buf, DC15[d]);
+
+        static const char* AI_ACC[4]  = { "38%-62% RELAX", "72%-98% SMART", "90%-99% SHARP", "99% RUTHLESS" };
+        static const char* BARR[4]    = { "RARE (STG 15+)", "STD (STG 3+)",  "HEAVY (STG 2+)", "MAX (STG 1+)" };
+        static const char* BONUS[4]   = { "+2 ON HIT",      "+1 ON HIT",     "+1 ON HIT",      "NONE (1/TURN)" };
+        static const char* AI_WP[4]   = { "STAGE 70+",      "STAGE 60+",     "STAGE 40+",      "STAGE 20+" };
+        static const char* MINES[4]   = { "LIGHT +2 CRATE", "STANDARD",      "DENSE (STG 20)", "MINEFIELD S15" };
+        static const char* MULT[4]    = { "0.75X SCORE",    "1.00X SCORE",   "1.50X SCORE",    "2.25X SCORE" };
+
+        std::snprintf(buf, sizeof(buf), "ENEMY AI : %s", AI_ACC[d]);
+        drawText(fbTop, 11, 66, buf, rgb8(230, 245, 255));
+        std::snprintf(buf, sizeof(buf), "SALVOS   : %s", BARR[d]);
+        drawText(fbTop, 11, 79, buf, rgb8(205, 232, 250));
+        std::snprintf(buf, sizeof(buf), "BONUS    : %s", BONUS[d]);
+        drawText(fbTop, 11, 92, buf, (d == 3) ? rgb8(255, 115, 125) : rgb8(95, 245, 185));
+        std::snprintf(buf, sizeof(buf), "AI TECH  : %s", AI_WP[d]);
+        drawText(fbTop, 11, 105, buf, rgb8(255, 208, 112));
+        std::snprintf(buf, sizeof(buf), "HAZARDS  : %s", MINES[d]);
+        drawText(fbTop, 11, 118, buf, rgb8(190, 222, 242));
+        fillRect(fbTop, 11, 130, 142, 1, rgb8(32, 74, 108));
+        std::snprintf(buf, sizeof(buf), "REWARD   : %s", MULT[d]);
+        drawText(fbTop, 11, 137, buf, DC15[d]);
+        std::snprintf(buf, sizeof(buf), "SAVE SLOT: SLOT %d", M.pendingNewSlot + 1);
+        drawText(fbTop, 11, 150, buf, rgb8(155, 215, 245));
+        drawText(fbTop, 11, 162, "LOCKED TO THIS CAMPAIGN!", rgb8(255, 222, 110));
     } else if (M.page == MP_GUIDE) {
         drawText(fbTop, 11, 50, "COMMANDER FIELD TIPS", rgb8(95, 245, 185));
         drawText(fbTop, 11, 65, "1. DIRECT HITS GRANT +1", rgb8(225, 242, 255));
@@ -4708,18 +5062,20 @@ static void renderTopMenuScreen() {
         drawText(fbTop, 11, 50, buf, rgb8(120, 232, 255));
 
         if (s.used) {
-            std::snprintf(buf, sizeof(buf), "CURRENT STAGE : %d / 100", s.stage);
-            drawText(fbTop, 11, 66, buf, rgb8(255, 230, 105));
-            std::snprintf(buf, sizeof(buf), "MAX UNLOCKED  : STAGE %d", s.maxStage);
-            drawText(fbTop, 11, 78, buf, rgb8(95, 245, 185));
-            std::snprintf(buf, sizeof(buf), "BEST SCORE    : %d", s.bestScore);
-            drawText(fbTop, 11, 90, buf, rgb8(140, 232, 255));
-            std::snprintf(buf, sizeof(buf), "VICTORIES     : %d", s.totalWins);
-            drawText(fbTop, 11, 102, buf, rgb8(215, 240, 255));
-            std::snprintf(buf, sizeof(buf), "SHIPS SUNK    : %d", s.totalSunk);
-            drawText(fbTop, 11, 114, buf, rgb8(255, 140, 110));
-            drawText(fbTop, 11, 128, "LAST THEATER:", rgb8(125, 178, 210));
-            drawText(fbTop, 11, 138, THEATERS[s.lastTheater % MAX_THEATERS].name, rgb8(255, 224, 110));
+            static const u16 DC15[4] = { rgb8(85, 242, 175), rgb8(120, 228, 255), rgb8(255, 200, 78), rgb8(255, 92, 112) };
+            int sd = s.difficulty & 3;
+            std::snprintf(buf, sizeof(buf), "DIFFICULTY : %s", DIFF_NAME[sd]);
+            drawText(fbTop, 11, 64, buf, DC15[sd]);
+            std::snprintf(buf, sizeof(buf), "STAGE      : %d / 100 (M%d)", s.stage, s.maxStage);
+            drawText(fbTop, 11, 75, buf, rgb8(255, 230, 105));
+            std::snprintf(buf, sizeof(buf), "BEST SCORE : %d", s.bestScore);
+            drawText(fbTop, 11, 86, buf, rgb8(140, 232, 255));
+            std::snprintf(buf, sizeof(buf), "VICTORIES  : %d", s.totalWins);
+            drawText(fbTop, 11, 97, buf, rgb8(215, 240, 255));
+            std::snprintf(buf, sizeof(buf), "SHIPS SUNK : %d", s.totalSunk);
+            drawText(fbTop, 11, 108, buf, rgb8(255, 140, 110));
+            drawText(fbTop, 11, 122, "LAST THEATER:", rgb8(125, 178, 210));
+            drawText(fbTop, 11, 132, THEATERS[s.lastTheater % MAX_THEATERS].name, rgb8(255, 224, 110));
 
             drawText(fbTop, 11, 152, "CAMPAIGN PROGRESS:", rgb8(140, 190, 220));
             fillRect(fbTop, 11, 161, 140, 7, rgb8(14, 34, 54));
@@ -4767,6 +5123,7 @@ static void renderTopMenuScreen() {
     if (M.page == MP_SLOTS) tip = "3 INDEPENDENT SAVE SLOTS WITH AUTO-SAVE TO SD";
     else if (M.page == MP_STAGE_SELECT) tip = "EXPLORE 65 THEATERS + 5 BRAND-NEW 3D BIOMES!";
     else if (M.page == MP_OPTIONS) tip = "CUSTOMIZE AUDIO, CAMERA ANGLE + FOLLOW-CAM";
+    else if (M.page == MP_DIFFICULTY) tip = "CHOOSE DIFFICULTY: SCALES ENEMY AI, SALVOS & SCORE";
     else if (M.page == MP_GUIDE) tip = "MASTER ALL 6 WEAPONS ACROSS 100 NAVAL STAGES";
     drawText(fbTop, 6, 183, tip, rgb8(238, 246, 255));
 }
@@ -4784,7 +5141,10 @@ static void handleMenuAction(int itemIdx) {
                 int st = gSlots[gActiveSlot].stage;
                 launchBattleFromMenu(gActiveSlot, st, -1, false, false);
             } else {
-                launchBattleFromMenu(0, 1, -1, true, false);
+                M.pendingNewSlot = 0;
+                M.pickDiff = DIFF_NORMAL;
+                M.page = MP_DIFFICULTY;
+                M.sel = (int)DIFF_NORMAL;
             }
         } else if (act == MMA_SLOTS) {
             M.page = MP_SLOTS; M.sel = gActiveSlot; M.confirmDelSlot = -1;
@@ -4805,8 +5165,14 @@ static void handleMenuAction(int itemIdx) {
         if (gSlots[sIdx].used) {
             launchBattleFromMenu(sIdx, gSlots[sIdx].stage, -1, false, false);
         } else {
-            launchBattleFromMenu(sIdx, 1, -1, true, false);
+            M.pendingNewSlot = sIdx;
+            M.pickDiff = DIFF_NORMAL;
+            M.page = MP_DIFFICULTY;
+            M.sel = (int)DIFF_NORMAL;
         }
+    } else if (M.page == MP_DIFFICULTY) {
+        playSynth(fbCrate, sizeof(fbCrate), 14000, 84);
+        launchBattleFromMenu(M.pendingNewSlot, 1, -1, true, false, M.pickDiff);
     } else if (M.page == MP_STAGE_SELECT) {
         if (!isStageBiomeSelectUnlocked()) { M.page = MP_MAIN; M.sel = 0; return; }
         playSynth(fbCrate, sizeof(fbCrate), 13800, 80);
@@ -4992,6 +5358,37 @@ static void stepMenuFrame(u32 kd, bool newTouch, int tx, int ty) {
             } else if (ty >= 132 && ty <= 166 && tx >= 22 && tx <= 234) {
                 M.sel = 2;
                 handleMenuAction(2);
+            }
+        }
+    } else if (M.page == MP_DIFFICULTY) {
+        if (kd & (KEY_UP | KEY_LEFT)) {
+            M.pickDiff = (Difficulty)(((int)M.pickDiff + 3) & 3);
+            M.sel = (int)M.pickDiff;
+            playSynth(fbCrate, sizeof(fbCrate), 12000, 50);
+        }
+        if (kd & (KEY_DOWN | KEY_RIGHT)) {
+            M.pickDiff = (Difficulty)(((int)M.pickDiff + 1) & 3);
+            M.sel = (int)M.pickDiff;
+            playSynth(fbCrate, sizeof(fbCrate), 12800, 50);
+        }
+        if (kd & (KEY_A | KEY_START)) handleMenuAction((int)M.pickDiff);
+        if (newTouch) {
+            if (tx >= 24 && tx <= 232 && ty >= 142 && ty <= 170) {
+                handleMenuAction((int)M.pickDiff);
+            } else if (tx >= 10 && tx <= 246) {
+                for (int i = 0; i < 4; ++i) {
+                    int by = 24 + i * 29;
+                    if (ty >= by && ty <= by + 25) {
+                        if ((int)M.pickDiff == i) {
+                            handleMenuAction(i);
+                        } else {
+                            M.pickDiff = (Difficulty)i;
+                            M.sel = i;
+                            playSynth(fbCrate, sizeof(fbCrate), 12600 + i * 400, 56);
+                        }
+                        break;
+                    }
+                }
             }
         }
     } else if (M.page == MP_OPTIONS) {
@@ -5366,7 +5763,7 @@ int main() {
                 G.setTicker(gCam.mode25D ? "CAMERA: 2.5D DEPTH VIEW" : "CAMERA: TOP-DOWN VIEW");
             }
         }
-        if (kd & KEY_X) { G.showPlayerOnBot = !G.showPlayerOnBot; }
+        if (kd & KEY_X) { G.showPlayerOnBot = !G.showPlayerOnBot; G.repelAllUnderwaterFromSunkenShips(); }
         if (kd & KEY_Y) { gAudioOn = !gAudioOn; updateAudioAmbience(SFX_NONE); writeAllSaveSlots(gAudioOn); }
         if (kd & KEY_START) {
             if ((kh & KEY_L) && (kh & KEY_R)) {
