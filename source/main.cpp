@@ -28,7 +28,7 @@ static constexpr int MAX_DROPS = 32;
 static constexpr int MAX_CLOUDS = 4;
 static constexpr int MAX_SEA_OBJS = 6;
 static constexpr int MAX_WHITECAPS = 10;
-static constexpr int MAX_THEATERS = 55;
+static constexpr int MAX_THEATERS = 65;
 
 // World-space board spans [-3.0, +3.0] on X and Z (always safely inside DS v16 [-8.0, +7.99]!)
 static constexpr float BOARD_SPAN = 6.0f;
@@ -641,7 +641,9 @@ enum BiomeRegion {
     REG_ARCTIC = 0, REG_ANTARCTIC, REG_TROPICAL, REG_MEDITERRANEAN, REG_FJORD,
     REG_DESERT, REG_VOLCANIC, REG_BIOLUM, REG_ATLANTIC, REG_KELP,
     REG_MANGROVE, REG_JAPAN, REG_CARIBBEAN, REG_BARRIER_REEF, REG_ATLANTIS,
-    REG_NORTH_SEA, REG_MARIANA
+    REG_NORTH_SEA, REG_MARIANA,
+    REG_BERMUDA_GRAVEYARD, REG_CYBER_HARBOR, REG_CRYSTAL_CAVERN,
+    REG_VENICE_LAGOON, REG_SOLAR_SALT_FLATS
 };
 
 struct TheaterDef {
@@ -708,15 +710,26 @@ static const TheaterDef THEATERS[MAX_THEATERS] = {
     {"TONGA RIFT",       REG_MARIANA,      ISL_VOLCANO,  TF_VOLC|TF_BIOLUM, {WX_NIGHT,WX_STORM,WX_AURORA,WX_SUNSET}},
     {"GULF OF EILAT",    REG_DESERT,       ISL_ATOLL,    0,                 {WX_CLEAR,WX_SUNSET,WX_CLEAR,WX_NIGHT}},
     {"AMALFI COAST",     REG_MEDITERRANEAN,ISL_CLIFF,    0,                 {WX_CLEAR,WX_SUNSET,WX_CLEAR,WX_NIGHT}},
-    {"SVALBARD FJORD",   REG_ARCTIC,       ISL_ICEBERG,  TF_ICE,            {WX_SNOW,WX_AURORA,WX_CLEAR,WX_MIST}},
-    {"ICELAND MAGMA",    REG_VOLCANIC,     ISL_VOLCANO,  TF_VOLC,           {WX_MIST,WX_NIGHT,WX_AURORA,WX_STORM}}
+    {"SVALBARD FJORD",   REG_ARCTIC,           ISL_ICEBERG,  TF_ICE,            {WX_SNOW,WX_AURORA,WX_CLEAR,WX_MIST}},
+    {"ICELAND MAGMA",    REG_VOLCANIC,         ISL_VOLCANO,  TF_VOLC,           {WX_MIST,WX_NIGHT,WX_AURORA,WX_STORM}},
+    {"PHANTOM SARGASSO", REG_BERMUDA_GRAVEYARD,ISL_CLIFF,    TF_BIOLUM,         {WX_MIST,WX_NIGHT,WX_STORM,WX_AURORA}},
+    {"SHIPWRECK ATOLL",  REG_BERMUDA_GRAVEYARD,ISL_ATOLL,    TF_BIOLUM,         {WX_NIGHT,WX_MIST,WX_AURORA,WX_STORM}},
+    {"NEON SEASTEAD",    REG_CYBER_HARBOR,     ISL_CLIFF,    TF_BIOLUM,         {WX_NIGHT,WX_STORM,WX_SUNSET,WX_AURORA}},
+    {"CYBER HARBOR",     REG_CYBER_HARBOR,     ISL_CLIFF,    TF_BIOLUM,         {WX_SUNSET,WX_NIGHT,WX_MIST,WX_CLEAR}},
+    {"AMETHYST SEA",     REG_CRYSTAL_CAVERN,   ISL_CLIFF,    TF_BIOLUM,         {WX_AURORA,WX_CLEAR,WX_NIGHT,WX_SUNSET}},
+    {"PRISM GROTTO",     REG_CRYSTAL_CAVERN,   ISL_ATOLL,    TF_BIOLUM,         {WX_CLEAR,WX_AURORA,WX_SUNSET,WX_NIGHT}},
+    {"VENICE LAGOON",    REG_VENICE_LAGOON,    ISL_TROPICAL, 0,                 {WX_CLEAR,WX_SUNSET,WX_MIST,WX_NIGHT}},
+    {"ADRIATIC CANALS",  REG_VENICE_LAGOON,    ISL_TROPICAL, 0,                 {WX_SUNSET,WX_CLEAR,WX_NIGHT,WX_MIST}},
+    {"PINK SALT FLATS",  REG_SOLAR_SALT_FLATS, ISL_ATOLL,    0,                 {WX_CLEAR,WX_SUNSET,WX_CLEAR,WX_NIGHT}},
+    {"FLAMINGO SHOALS",  REG_SOLAR_SALT_FLATS, ISL_TROPICAL, 0,                 {WX_SUNSET,WX_CLEAR,WX_CLEAR,WX_MIST}}
 };
 
 static const char* WX_NAME[7] = {"CLEAR","SUNSET","MIST","STORM","NIGHT","SNOW","AURORA"};
 
 static bool regionSupportsDolphins(BiomeRegion r) {
     return r == REG_TROPICAL || r == REG_MEDITERRANEAN || r == REG_DESERT || r == REG_ATLANTIC ||
-           r == REG_CARIBBEAN || r == REG_BARRIER_REEF || r == REG_ATLANTIS || r == REG_JAPAN || r == REG_KELP;
+           r == REG_CARIBBEAN || r == REG_BARRIER_REEF || r == REG_ATLANTIS || r == REG_JAPAN ||
+           r == REG_KELP || r == REG_VENICE_LAGOON || r == REG_SOLAR_SALT_FLATS;
 }
 
 static GfxId seabedForRegion(BiomeRegion r) {
@@ -736,8 +749,13 @@ static GfxId seabedForRegion(BiomeRegion r) {
         case REG_CARIBBEAN:
         case REG_BARRIER_REEF:  return GFX_SEABED_BARRIER_REEF;
         case REG_ATLANTIS:      return GFX_SEABED_ATLANTIS;
-        case REG_NORTH_SEA:     return GFX_SEABED_NORTH_SEA;
-        case REG_MARIANA:       return GFX_SEABED_MARIANA;
+        case REG_NORTH_SEA:         return GFX_SEABED_NORTH_SEA;
+        case REG_MARIANA:           return GFX_SEABED_MARIANA;
+        case REG_BERMUDA_GRAVEYARD: return GFX_SEABED_BERMUDA;
+        case REG_CYBER_HARBOR:      return GFX_SEABED_CYBER;
+        case REG_CRYSTAL_CAVERN:    return GFX_SEABED_CRYSTAL;
+        case REG_VENICE_LAGOON:     return GFX_SEABED_VENICE;
+        case REG_SOLAR_SALT_FLATS:  return GFX_SEABED_SALT_PINK;
     }
     return GFX_SEABED_TROPICAL;
 }
@@ -753,14 +771,24 @@ static GfxId landmarkForTheater(const TheaterDef& th, int corner) {
             case REG_ARCTIC:      return GFX_ENV_ICE_FLOE_BEAR;
             case REG_TROPICAL:
             case REG_BARRIER_REEF:return GFX_ENV_TROPICAL_LAGOON;
-            case REG_DESERT:      return GFX_ENV_DESERT_CLIFF;
-            case REG_FJORD:       return GFX_ENV_FJORD_PINE_ROCK;
+            case REG_DESERT:            return GFX_ENV_DESERT_CLIFF;
+            case REG_FJORD:             return GFX_ENV_FJORD_PINE_ROCK;
+            case REG_BERMUDA_GRAVEYARD: return GFX_ENV_BERMUDA_WRECK_ISLAND;
+            case REG_CYBER_HARBOR:      return GFX_ENV_CYBER_SEASTEAD;
+            case REG_CRYSTAL_CAVERN:    return GFX_ENV_CRYSTAL_SPIRE_ISLAND;
+            case REG_VENICE_LAGOON:     return GFX_ENV_VENICE_PALAZZO_ISLAND;
+            case REG_SOLAR_SALT_FLATS:  return GFX_ENV_SALT_MESA_ISLAND;
             default: break;
         }
     } else if (corner == 1) {
         if (th.region == REG_NORTH_SEA || th.region == REG_ATLANTIC) return GFX_OBJ_RADAR_RIG;
         if (th.region == REG_MEDITERRANEAN || th.region == REG_FJORD) return GFX_OBJ_LIGHTHOUSE_ROCK;
         if (th.region == REG_BARRIER_REEF || th.region == REG_CARIBBEAN) return GFX_OBJ_REEF_SHOAL;
+        if (th.region == REG_BERMUDA_GRAVEYARD) return GFX_OBJ_BERMUDA_OBELISK;
+        if (th.region == REG_CYBER_HARBOR)      return GFX_OBJ_CYBER_BEACON_TOWER;
+        if (th.region == REG_CRYSTAL_CAVERN)    return GFX_OBJ_CRYSTAL_ARCH;
+        if (th.region == REG_VENICE_LAGOON)     return GFX_OBJ_VENICE_FORTRESS;
+        if (th.region == REG_SOLAR_SALT_FLATS)  return GFX_OBJ_SALT_PILLARS;
     }
     switch (th.isl) {
         case ISL_ATOLL:   return GFX_OBJ_ISLAND_ATOLL;
@@ -772,13 +800,15 @@ static GfxId landmarkForTheater(const TheaterDef& th, int corner) {
 }
 
 static GfxId seabedPropGfx(int kind) {
-    static const GfxId P[11] = {
+    static const GfxId P[16] = {
         GFX_SEABED_PROP_SEAGRASS, GFX_SEABED_PROP_CORAL, GFX_SEABED_PROP_RUINS,
         GFX_SEABED_PROP_STARFISH, GFX_SEABED_PROP_VENT, GFX_SEABED_PROP_BIOLUM,
         GFX_SEABED_PROP_ARCTIC_ROCK, GFX_SEABED_PROP_ANCHOR, GFX_SEABED_PROP_GALLEON,
-        GFX_SEABED_PROP_ATLANTIS_TEMPLE, GFX_SEABED_PROP_KELP_CANOPY
+        GFX_SEABED_PROP_ATLANTIS_TEMPLE, GFX_SEABED_PROP_KELP_CANOPY,
+        GFX_SEABED_PROP_SKULL_REEF, GFX_SEABED_PROP_CABLE_NODE, GFX_SEABED_PROP_GEODE,
+        GFX_SEABED_PROP_AMPHORA, GFX_SEABED_PROP_SALT_BLOOM
     };
-    return (kind >= 0 && kind < 11) ? P[kind] : GFX_SEABED_PROP_ANCHOR;
+    return (kind >= 0 && kind < 16) ? P[kind] : GFX_SEABED_PROP_ANCHOR;
 }
 
 static GfxId shipGfxFor(ShipClass cls, bool enemy, int state) {
@@ -804,7 +834,7 @@ static GfxId shipGfxFor(ShipClass cls, bool enemy, int state) {
 
 static GfxId wildlifeGfxFor(int sp, int f4) {
     int f = f4 & 3;
-    static const GfxId TBL[22][4] = {
+    static const GfxId TBL[24][4] = {
         {GFX_WILDLIFE_WHALE_0,      GFX_WILDLIFE_WHALE_1,      GFX_WILDLIFE_WHALE_2,      GFX_WILDLIFE_WHALE_3},
         {GFX_WILDLIFE_MANTA_0,      GFX_WILDLIFE_MANTA_1,      GFX_WILDLIFE_MANTA_2,      GFX_WILDLIFE_MANTA_3},
         {GFX_WILDLIFE_SHARK_0,      GFX_WILDLIFE_SHARK_1,      GFX_WILDLIFE_SHARK_2,      GFX_WILDLIFE_SHARK_3},
@@ -826,9 +856,11 @@ static GfxId wildlifeGfxFor(int sp, int f4) {
         {GFX_WILDLIFE_MORAY_0,      GFX_WILDLIFE_MORAY_1,      GFX_WILDLIFE_MORAY_2,      GFX_WILDLIFE_MORAY_3},
         {GFX_WILDLIFE_DUGONG_0,     GFX_WILDLIFE_DUGONG_1,     GFX_WILDLIFE_DUGONG_2,     GFX_WILDLIFE_DUGONG_3},
         {GFX_WILDLIFE_ANGLERFISH_0, GFX_WILDLIFE_ANGLERFISH_1, GFX_WILDLIFE_ANGLERFISH_2, GFX_WILDLIFE_ANGLERFISH_3},
-        {GFX_WILDLIFE_OARFISH_0,    GFX_WILDLIFE_OARFISH_1,    GFX_WILDLIFE_OARFISH_2,    GFX_WILDLIFE_OARFISH_3}
+        {GFX_WILDLIFE_OARFISH_0,    GFX_WILDLIFE_OARFISH_1,    GFX_WILDLIFE_OARFISH_2,    GFX_WILDLIFE_OARFISH_3},
+        {GFX_WILDLIFE_KRAKEN_0,     GFX_WILDLIFE_KRAKEN_1,     GFX_WILDLIFE_KRAKEN_2,     GFX_WILDLIFE_KRAKEN_3},
+        {GFX_WILDLIFE_SEADRAGON_0,  GFX_WILDLIFE_SEADRAGON_1,  GFX_WILDLIFE_SEADRAGON_2,  GFX_WILDLIFE_SEADRAGON_3}
     };
-    return (sp >= 0 && sp < 22) ? TBL[sp][f] : GFX_WILDLIFE_WHALE_0;
+    return (sp >= 0 && sp < 24) ? TBL[sp][f] : GFX_WILDLIFE_WHALE_0;
 }
 
 static GfxId fishGfxFor(int schoolKind, int pose) {
@@ -1131,6 +1163,20 @@ struct NavalGame {
             int j = rndInt(i + 1);
             int tmp = theaterOrder[i]; theaterOrder[i] = theaterOrder[j]; theaterOrder[j] = tmp;
         }
+        // Guarantee players experience at least 2 of the 5 brand-new biomes (indices 55..64) in their first 4 stages!
+        int placedNew = 0;
+        for (int slot = 0; slot < 4 && placedNew < 2; ++slot) {
+            if (theaterOrder[slot] >= 55) { placedNew++; continue; }
+            if (slot == 0 || slot == 2) {
+                for (int k = 4; k < MAX_THEATERS; ++k) {
+                    if (theaterOrder[k] >= 55) {
+                        int tmp = theaterOrder[slot]; theaterOrder[slot] = theaterOrder[k]; theaterOrder[k] = tmp;
+                        placedNew++;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     const TheaterDef& curTheater() const { return THEATERS[theaterIdx]; }
@@ -1259,20 +1305,27 @@ struct NavalGame {
                 case REG_KELP:
                 case REG_MANGROVE:     k = (i % 2 == 0) ? 10 : 0; break;
                 case REG_CARIBBEAN:    k = (i == 0) ? 8 : ((i % 2 == 0) ? 1 : 3); break;
-                case REG_ATLANTIS:     k = (i == 0) ? 9 : ((i % 2 == 0) ? 2 : 5); break;
-                case REG_MARIANA:      k = (i % 2 == 0) ? 4 : 5; break;
-                default:               k = (i % 3 == 0) ? 6 : ((i % 3 == 1) ? 0 : 7); break;
+                case REG_ATLANTIS:          k = (i == 0) ? 9 : ((i % 2 == 0) ? 2 : 5); break;
+                case REG_MARIANA:           k = (i % 2 == 0) ? 4 : 5; break;
+                case REG_BERMUDA_GRAVEYARD: k = (i % 3 == 0) ? 11 : ((i % 3 == 1) ? 8 : 7); break;
+                case REG_CYBER_HARBOR:      k = (i % 2 == 0) ? 12 : 5; break;
+                case REG_CRYSTAL_CAVERN:    k = (i % 2 == 0) ? 13 : 5; break;
+                case REG_VENICE_LAGOON:     k = (i % 3 == 0) ? 14 : ((i % 3 == 1) ? 2 : 0); break;
+                case REG_SOLAR_SALT_FLATS:  k = (i % 2 == 0) ? 15 : 3; break;
+                default:                    k = (i % 3 == 0) ? 6 : ((i % 3 == 1) ? 0 : 7); break;
             }
             props[i] = {0.08f + rndF() * 0.84f, 0.08f + rndF() * 0.84f, k};
         }
 
-        static const int POOLS[17][4] = {
+        static const int POOLS[22][4] = {
             {14,15,13, 4}, { 6, 4,11, 0}, {16, 3, 1, 2},
             { 8, 3, 7, 2}, { 4,11,14, 0}, {19,17, 3, 9},
             {20,21,12, 5}, {20,12,21, 5}, { 7, 0, 2,10},
             {11, 4, 2, 8}, {19, 3, 9, 8}, { 7,21, 8, 1},
             {10, 3,16, 1}, {16,17, 3, 1}, { 8, 7, 3,12},
-            { 4,11, 0, 2}, {20,12,21, 5}
+            { 4,11, 0, 2}, {22,20,12, 5},
+            {22,12, 8, 5}, {22, 1, 5, 7}, {23,22, 5, 1},
+            {23, 3, 8, 7}, {23, 1, 3, 9}
         };
         for (int i = 0; i < MAX_MARINE; ++i) {
             int sp = POOLS[(int)reg][i & 3];
@@ -1281,8 +1334,8 @@ struct NavalGame {
 
         for (int i = 0; i < MAX_SCHOOLS; ++i) {
             int fk = 4;
-            if (reg == REG_TROPICAL || reg == REG_BARRIER_REEF || reg == REG_CARIBBEAN) fk = (i & 1) ? 5 : 2;
-            else if (reg == REG_BIOLUM || reg == REG_MARIANA) fk = 6;
+            if (reg == REG_TROPICAL || reg == REG_BARRIER_REEF || reg == REG_CARIBBEAN || reg == REG_SOLAR_SALT_FLATS) fk = (i & 1) ? 5 : 2;
+            else if (reg == REG_BIOLUM || reg == REG_MARIANA || reg == REG_BERMUDA_GRAVEYARD || reg == REG_CYBER_HARBOR || reg == REG_CRYSTAL_CAVERN) fk = 6;
             else if (reg == REG_ARCTIC || reg == REG_ANTARCTIC || reg == REG_FJORD || reg == REG_NORTH_SEA) fk = 4;
             else fk = (i & 1) ? 0 : 1;
             schools[i] = {0.14f + rndF() * 0.72f, 0.14f + rndF() * 0.72f, rndF() * 6.28f, 0.025f + rndF() * 0.010f, fk, rndF() * 6.28f};
@@ -1291,16 +1344,17 @@ struct NavalGame {
         for (int i = 0; i < MAX_CRABS; ++i) {
             int ck = 0;
             if (reg == REG_ARCTIC || reg == REG_ANTARCTIC) ck = -1;
-            else if (reg == REG_BIOLUM || reg == REG_MARIANA || reg == REG_ATLANTIS) ck = 2;
-            else if (reg == REG_FJORD || reg == REG_KELP || reg == REG_NORTH_SEA) ck = 1;
+            else if (reg == REG_BIOLUM || reg == REG_MARIANA || reg == REG_ATLANTIS || reg == REG_BERMUDA_GRAVEYARD || reg == REG_CRYSTAL_CAVERN) ck = 2;
+            else if (reg == REG_FJORD || reg == REG_KELP || reg == REG_NORTH_SEA || reg == REG_CYBER_HARBOR) ck = 1;
             else ck = 0;
             crabs[i] = {0.14f + rndF() * 0.72f, 0.14f + rndF() * 0.72f, rndF() * 6.28f, 0.009f, ck};
         }
 
-        int bk = 0; // 0=Seagull, 1=Parrot, 2=Toucan, 3=Albatross
-        if (reg == REG_MANGROVE || (reg == REG_TROPICAL && (stage & 1))) bk = 2;
+        int bk = 0; // 0=Seagull, 1=Parrot, 2=Toucan, 3=Albatross, 4=Flamingo
+        if (reg == REG_SOLAR_SALT_FLATS || (reg == REG_VENICE_LAGOON && (stage & 1))) bk = 4;
+        else if (reg == REG_MANGROVE || (reg == REG_TROPICAL && (stage & 1))) bk = 2;
         else if (reg == REG_TROPICAL || reg == REG_CARIBBEAN || reg == REG_BARRIER_REEF) bk = 1;
-        else if (reg == REG_ANTARCTIC || reg == REG_VOLCANIC || reg == REG_BIOLUM || reg == REG_MARIANA) bk = 3;
+        else if (reg == REG_ANTARCTIC || reg == REG_VOLCANIC || reg == REG_BIOLUM || reg == REG_MARIANA || reg == REG_BERMUDA_GRAVEYARD || reg == REG_CRYSTAL_CAVERN) bk = 3;
         for (int i = 0; i < MAX_BIRDS; ++i) {
             birds[i] = {rndF(), rndF(), rndF() * 6.28f, 0.044f + rndF() * 0.020f, rndF() * 6.28f, bk};
         }
@@ -1309,9 +1363,14 @@ struct NavalGame {
             dolphins[i] = {0.22f + i * 0.45f, 0.28f + i * 0.42f, rndF() * 6.28f, 0.038f, -1.0f, 1.4f + i * 2.4f, false};
         }
 
-        // 6 patrol vessel types including Fuel Barge!
-        int vk = 0; // 0=RHIB, 1=Icebreaker, 2=Catamaran, 3=Cargo Tanker, 4=Schooner, 5=Fuel Barge
-        if (reg == REG_ARCTIC || reg == REG_ANTARCTIC) vk = 1;
+        // 11 patrol vessel types (6 classic + 5 brand-new biome vessels!)
+        int vk = 0;
+        if (reg == REG_BERMUDA_GRAVEYARD) vk = 6;
+        else if (reg == REG_CYBER_HARBOR) vk = 7;
+        else if (reg == REG_CRYSTAL_CAVERN) vk = 8;
+        else if (reg == REG_VENICE_LAGOON) vk = 9;
+        else if (reg == REG_SOLAR_SALT_FLATS) vk = 10;
+        else if (reg == REG_ARCTIC || reg == REG_ANTARCTIC) vk = 1;
         else if (reg == REG_CARIBBEAN || reg == REG_ATLANTIS) vk = 4;
         else if (reg == REG_TROPICAL || reg == REG_BARRIER_REEF || reg == REG_MANGROVE) vk = 2;
         else if (reg == REG_NORTH_SEA || reg == REG_ATLANTIC || reg == REG_FJORD) vk = (stage & 1) ? 5 : 3;
@@ -1323,21 +1382,32 @@ struct NavalGame {
             clouds[i] = {rndF(), 0.10f + i * 0.24f, 0.014f + rndF() * 0.012f, 1.35f + rndF() * 0.70f, i & 3};
         }
 
-        // Floating ambient sea models around the visible edges of the 3D arena (Buoys, Ice Drifts, Kelp Flotsam, Debris)
+        // Floating ambient sea models around the visible edges of the 3D arena
         static const float RING_X[MAX_SEA_OBJS] = { -3.55f,  3.55f, -3.70f,  3.65f, -1.80f,  2.05f };
         static const float RING_Z[MAX_SEA_OBJS] = {  1.65f, -1.55f, -0.45f,  0.55f, -3.55f, -3.50f };
         seaObjCount = MAX_SEA_OBJS;
         for (int i = 0; i < MAX_SEA_OBJS; ++i) {
             GfxId gid = (i & 1) ? GFX_OBJ_BUOY : GFX_OBJ_DEBRIS;
-            if ((th.flags & TF_ICE) || reg == REG_FJORD) {
+            if (reg == REG_BERMUDA_GRAVEYARD) {
+                gid = (i % 3 == 0) ? GFX_OBJ_SARGASSO_RAFT : ((i % 3 == 1) ? GFX_OBJ_DEBRIS : GFX_OBJ_BUOY);
+            } else if (reg == REG_CYBER_HARBOR) {
+                gid = (i % 2 == 0) ? GFX_OBJ_CYBER_DRONE_BUOY : GFX_OBJ_BUOY;
+            } else if (reg == REG_CRYSTAL_CAVERN) {
+                gid = GFX_OBJ_CRYSTAL_SHARD_FLOAT;
+            } else if (reg == REG_VENICE_LAGOON) {
+                gid = (i % 3 == 2) ? GFX_OBJ_BUOY : GFX_OBJ_VENICE_PILING;
+            } else if (reg == REG_SOLAR_SALT_FLATS) {
+                gid = (i % 3 == 2) ? GFX_OBJ_BUOY : GFX_OBJ_SALT_CRUST_FLOE;
+            } else if ((th.flags & TF_ICE) || reg == REG_FJORD) {
                 gid = (i % 3 == 0) ? GFX_ENV_ICE_DRIFT_0 : ((i % 3 == 1) ? GFX_ENV_ICE_DRIFT_1 : GFX_OBJ_BUOY);
             } else if (reg == REG_KELP || reg == REG_MANGROVE) {
                 gid = (i % 3 == 0) ? GFX_OBJ_KELP_FLOTSAM : ((i % 3 == 1) ? GFX_OBJ_BUOY : GFX_OBJ_DEBRIS);
             } else if (i == 0 || i == 3) {
                 gid = GFX_OBJ_BUOY;
             }
+            float sc = (gid == GFX_ENV_ICE_DRIFT_0 || gid == GFX_ENV_ICE_DRIFT_1 || gid == GFX_OBJ_SARGASSO_RAFT || gid == GFX_OBJ_SALT_CRUST_FLOE) ? 0.88f : 0.58f;
             seaObjs[i] = {RING_X[i] + (rndF() - 0.5f) * 0.45f, RING_Z[i] + (rndF() - 0.5f) * 0.45f,
-                          rndF() * 6.28f, (gid == GFX_ENV_ICE_DRIFT_0 || gid == GFX_ENV_ICE_DRIFT_1) ? 0.92f : 0.56f, gid};
+                          rndF() * 6.28f, sc, gid};
         }
         for (int i = 0; i < MAX_WHITECAPS; ++i) {
             whitecaps[i] = { -6.5f + rndF() * 13.0f, -6.5f + rndF() * 13.0f, 0.25f + rndF() * 0.28f, rndF() * 6.28f };
@@ -1374,11 +1444,13 @@ struct NavalGame {
         // PRIORITY 3: Living Maritime Ecosystem & ALL Stage Models (Guaranteed VRAM before secondary VFX!)
         ensureTex3D(landmarkForTheater(th, 0));
         ensureTex3D(landmarkForTheater(th, 1));
-        static const GfxId VESSELS[6] = {
+        static const GfxId VESSELS[11] = {
             GFX_OBJ_RHIB_PATROL, GFX_OBJ_ARCTIC_ICEBREAKER, GFX_OBJ_TROPICAL_CATAMARAN,
-            GFX_OBJ_CARGO_TANKER, GFX_OBJ_SAILING_SCHOONER, GFX_OBJ_FUEL_BARGE
+            GFX_OBJ_CARGO_TANKER, GFX_OBJ_SAILING_SCHOONER, GFX_OBJ_FUEL_BARGE,
+            GFX_OBJ_GHOST_FRIGATE, GFX_OBJ_CYBER_HYDROFOIL, GFX_OBJ_CRYSTAL_SKIFF,
+            GFX_OBJ_VENICE_GONDOLA, GFX_OBJ_SALT_HARVESTER
         };
-        ensureTex3D(VESSELS[vessel.kind % 6]);
+        ensureTex3D(VESSELS[vessel.kind % 11]);
         for (int i = 0; i < seaObjCount; ++i) ensureTex3D(seaObjs[i].gfx);
         for (int i = 0; i < propCount; ++i) ensureTex3D(seabedPropGfx(props[i].kind));
 
@@ -1399,12 +1471,16 @@ struct NavalGame {
             GfxId cid = (crabs[0].kind == 2) ? GFX_WILDLIFE_NAUTILUS : ((crabs[0].kind == 1) ? GFX_WILDLIFE_LOBSTER : GFX_WILDLIFE_CRAB);
             ensureTex3D(cid);
         }
-        static const GfxId GULL4[4]   = {GFX_ANIM_SEAGULL_0,GFX_ANIM_SEAGULL_2,GFX_ANIM_SEAGULL_4,GFX_ANIM_SEAGULL_6};
-        static const GfxId PARROT4[4] = {GFX_ANIM_PARROT_0,GFX_ANIM_PARROT_2,GFX_ANIM_PARROT_4,GFX_ANIM_PARROT_6};
-        static const GfxId TOUCAN4[4] = {GFX_ANIM_TOUCAN_0,GFX_ANIM_TOUCAN_2,GFX_ANIM_TOUCAN_4,GFX_ANIM_TOUCAN_6};
-        static const GfxId ALBAT4[4]  = {GFX_ANIM_ALBATROSS_0,GFX_ANIM_ALBATROSS_1,GFX_ANIM_ALBATROSS_2,GFX_ANIM_ALBATROSS_3};
+        static const GfxId GULL4[4]     = {GFX_ANIM_SEAGULL_0,GFX_ANIM_SEAGULL_2,GFX_ANIM_SEAGULL_4,GFX_ANIM_SEAGULL_6};
+        static const GfxId PARROT4[4]   = {GFX_ANIM_PARROT_0,GFX_ANIM_PARROT_2,GFX_ANIM_PARROT_4,GFX_ANIM_PARROT_6};
+        static const GfxId TOUCAN4[4]   = {GFX_ANIM_TOUCAN_0,GFX_ANIM_TOUCAN_2,GFX_ANIM_TOUCAN_4,GFX_ANIM_TOUCAN_6};
+        static const GfxId ALBAT4[4]    = {GFX_ANIM_ALBATROSS_0,GFX_ANIM_ALBATROSS_1,GFX_ANIM_ALBATROSS_2,GFX_ANIM_ALBATROSS_3};
+        static const GfxId FLAMINGO4[4] = {GFX_ANIM_FLAMINGO_0,GFX_ANIM_FLAMINGO_1,GFX_ANIM_FLAMINGO_2,GFX_ANIM_FLAMINGO_3};
         for (int f = 0; f < 4; ++f) {
-            GfxId bid = (birds[0].kind == 2) ? TOUCAN4[f] : ((birds[0].kind == 1) ? PARROT4[f] : ((birds[0].kind == 3) ? ALBAT4[f] : GULL4[f]));
+            GfxId bid = (birds[0].kind == 4) ? FLAMINGO4[f]
+                      : ((birds[0].kind == 2) ? TOUCAN4[f]
+                      : ((birds[0].kind == 1) ? PARROT4[f]
+                      : ((birds[0].kind == 3) ? ALBAT4[f] : GULL4[f])));
             ensureTex3D(bid);
         }
         if (birds[0].kind == 0) { ensureTex3D(GFX_BIRD_SEAGULL_DIVE); ensureTex3D(GFX_BIRD_SEAGULL_CATCH); }
@@ -1672,24 +1748,26 @@ struct NavalGame {
             }
         }
 
-        // Dynamic rare-by-default probabilities that ramp sharply on hits, streaks, kills, mines & victory!
+        // Truly RARE cinematic Follow-Cam (~1-2 times per entire stage) with strict cooldown!
+        // Probabilities stay very low on misses and climb meaningfully only on hits, streaks, kills & victory.
         bool willWinStage = (shipsLeftAlive > 0 && shipsSunkByShot >= shipsLeftAlive);
         int chancePct = 0;
         if (willWinStage) {
-            chancePct = 100; // Always celebrate the final winning kill-shot!
+            chancePct = 75;  // Memorable finale kill-cam on stage victory
         } else if (willSink || willHitMine) {
-            chancePct = 70;  // Dramatic kill-cam / mine chain-cam (bypasses cooldown!)
+            // Sinking a ship or hitting a sea mine: 24% when ready, 8% if still in cooldown, 0% back-to-back
+            chancePct = (followCamCooldown >= 3) ? 0 : ((followCamCooldown > 0) ? 8 : 24);
         } else if (anyShipHit) {
-            int streakBonus = (hitStreak < 3 ? hitStreak : 3) * 12;
-            chancePct = (salvo ? 45 : 30) + streakBonus; // 30% -> 42% -> 54% -> 66% on hit streak!
-            if (followCamCooldown > 0) chancePct = (chancePct * 45) / 100;
+            // Direct hit: 8% base (+4% per streak up to +12% -> max 20%; Salvo 12% base), 0% during cooldown
+            int streakBonus = (hitStreak < 3 ? hitStreak : 3) * 4;
+            chancePct = (followCamCooldown > 0) ? 0 : ((salvo ? 12 : 8) + streakBonus);
         } else {
-            // Misses are genuinely rare so normal gameplay stays brisk!
-            chancePct = (followCamCooldown > 0) ? 0 : (salvo ? 12 : 8);
+            // Regular miss: ultra-rare 2% (3% on Salvo), 0% during cooldown
+            chancePct = (followCamCooldown > 0) ? 0 : (salvo ? 3 : 2);
         }
 
         if (rndInt(100) < chancePct) {
-            followCamCooldown = (willSink || willHitMine) ? 1 : 2;
+            followCamCooldown = 4; // Strict 4-shot cooldown prevents frequent/back-to-back zoom cams!
             return true;
         }
         if (followCamCooldown > 0) followCamCooldown--;
@@ -2145,7 +2223,7 @@ struct NavalGame {
                                 launched++;
                             }
                         }
-                        if (firstIdx >= 0 && rndInt(100) < 25) beginMissileZoomCam(firstIdx);
+                        if (firstIdx >= 0 && followCamCooldown == 0 && rndInt(100) < 8) { followCamCooldown = 4; beginMissileZoomCam(firstIdx); }
                         playSynth(fbCannon, sizeof(fbCannon), 9800, 112);
                         setTicker("INCOMING! ENEMY 5-ROCKET CROSS SALVO!");
                         return;
@@ -2508,7 +2586,8 @@ struct NavalGame {
         else if ((th.flags & TF_BIOLUM) || th.region == REG_MARIANA) wantAmb = SFX_AMB_ABYSS_DEEP;
         else if (curWx == WX_NIGHT || curWx == WX_AURORA) wantAmb = SFX_AMB_NIGHT_SEA;
         else if (th.region == REG_TROPICAL || th.region == REG_BARRIER_REEF || th.region == REG_CARIBBEAN ||
-                 th.region == REG_MANGROVE || th.region == REG_MEDITERRANEAN || th.region == REG_DESERT)
+                 th.region == REG_MANGROVE || th.region == REG_MEDITERRANEAN || th.region == REG_DESERT ||
+                 th.region == REG_VENICE_LAGOON || th.region == REG_SOLAR_SALT_FLATS)
             wantAmb = SFX_AMB_TROPICAL_BREEZE;
         updateAudioAmbience(wantAmb);
 
@@ -3229,9 +3308,11 @@ static void render3DBottomScreen() {
                        G.seaObjs[i].sc, G.seaObjs[i].sc, fastSin(G.timeSec * 0.6f + i) * 0.14f, 30, 20 + (i & 1), ambR, ambG, ambB);
     }
 
-    static const GfxId VESSELS[6] = {
+    static const GfxId VESSELS[11] = {
         GFX_OBJ_RHIB_PATROL, GFX_OBJ_ARCTIC_ICEBREAKER, GFX_OBJ_TROPICAL_CATAMARAN,
-        GFX_OBJ_CARGO_TANKER, GFX_OBJ_SAILING_SCHOONER, GFX_OBJ_FUEL_BARGE
+        GFX_OBJ_CARGO_TANKER, GFX_OBJ_SAILING_SCHOONER, GFX_OBJ_FUEL_BARGE,
+        GFX_OBJ_GHOST_FRIGATE, GFX_OBJ_CYBER_HYDROFOIL, GFX_OBJ_CRYSTAL_SKIFF,
+        GFX_OBJ_VENICE_GONDOLA, GFX_OBJ_SALT_HARVESTER
     };
     float vwx = -BOARD_HALF + G.vessel.x * BOARD_SPAN;
     float vwz = -BOARD_HALF + G.vessel.y * BOARD_SPAN;
@@ -3240,7 +3321,7 @@ static void render3DBottomScreen() {
         drawFlatQuad3D(GFX_VFX_SEARCHLIGHT, vwx + fastCos(G.vessel.ang) * 0.65f, 0.045f, vwz + fastSin(G.vessel.ang) * 0.65f,
                        1.25f, 0.72f, -G.vessel.ang, 15, 23, 255, 248, 205);
     }
-    drawFlatQuad3D(VESSELS[G.vessel.kind % 6], vwx, 0.045f, vwz, 0.96f, 0.48f, -G.vessel.ang, 31, 0, ambR, ambG, ambB);
+    drawFlatQuad3D(VESSELS[G.vessel.kind % 11], vwx, 0.045f, vwz, 0.96f, 0.48f, -G.vessel.ang, 31, 0, ambR, ambG, ambB);
 
     const Ship* ships = isPlayerBoard ? G.playerShips : G.enemyShips;
     int sCnt = isPlayerBoard ? G.playerShipCount : G.enemyShipCount;
@@ -3554,19 +3635,21 @@ static void render3DBottomScreen() {
     drawFlatQuad3D(GFX_OBJ_HELI_BODY, hx, 1.30f, hz, 0.76f, 0.54f, -G.heli.ang, 30, 47, ambR, ambG, ambB);
     drawFlatQuad3D(GFX_OBJ_HELI_ROTOR, hx, 1.36f, hz, 0.82f, 0.82f, G.timeSec * 22.0f, 20, 48, 220, 235, 245);
 
-    static const GfxId GULL4[4]   = {GFX_ANIM_SEAGULL_0,GFX_ANIM_SEAGULL_2,GFX_ANIM_SEAGULL_4,GFX_ANIM_SEAGULL_6};
-    static const GfxId PARROT4[4] = {GFX_ANIM_PARROT_0,GFX_ANIM_PARROT_2,GFX_ANIM_PARROT_4,GFX_ANIM_PARROT_6};
-    static const GfxId TOUCAN4[4] = {GFX_ANIM_TOUCAN_0,GFX_ANIM_TOUCAN_2,GFX_ANIM_TOUCAN_4,GFX_ANIM_TOUCAN_6};
-    static const GfxId ALBAT4[4]  = {GFX_ANIM_ALBATROSS_0,GFX_ANIM_ALBATROSS_1,GFX_ANIM_ALBATROSS_2,GFX_ANIM_ALBATROSS_3};
+    static const GfxId GULL4[4]     = {GFX_ANIM_SEAGULL_0,GFX_ANIM_SEAGULL_2,GFX_ANIM_SEAGULL_4,GFX_ANIM_SEAGULL_6};
+    static const GfxId PARROT4[4]   = {GFX_ANIM_PARROT_0,GFX_ANIM_PARROT_2,GFX_ANIM_PARROT_4,GFX_ANIM_PARROT_6};
+    static const GfxId TOUCAN4[4]   = {GFX_ANIM_TOUCAN_0,GFX_ANIM_TOUCAN_2,GFX_ANIM_TOUCAN_4,GFX_ANIM_TOUCAN_6};
+    static const GfxId ALBAT4[4]    = {GFX_ANIM_ALBATROSS_0,GFX_ANIM_ALBATROSS_1,GFX_ANIM_ALBATROSS_2,GFX_ANIM_ALBATROSS_3};
+    static const GfxId FLAMINGO4[4] = {GFX_ANIM_FLAMINGO_0,GFX_ANIM_FLAMINGO_1,GFX_ANIM_FLAMINGO_2,GFX_ANIM_FLAMINGO_3};
     for (int i = 0; i < MAX_BIRDS; ++i) {
         float bx = -BOARD_HALF + G.birds[i].x * BOARD_SPAN;
         float bz = -BOARD_HALF + G.birds[i].y * BOARD_SPAN;
         int wf = ((int)G.birds[i].wing) & 3;
         float diveCycle = wrap01(G.timeSec * 0.11f + i * 0.27f);
         float by = 1.48f;
-        GfxId bid = (G.birds[i].kind == 2) ? TOUCAN4[wf]
+        GfxId bid = (G.birds[i].kind == 4) ? FLAMINGO4[wf]
+                  : ((G.birds[i].kind == 2) ? TOUCAN4[wf]
                   : ((G.birds[i].kind == 1) ? PARROT4[wf]
-                  : ((G.birds[i].kind == 3) ? ALBAT4[wf] : GULL4[wf]));
+                  : ((G.birds[i].kind == 3) ? ALBAT4[wf] : GULL4[wf])));
         if ((G.birds[i].kind == 0 || G.birds[i].kind == 3) && diveCycle > 0.82f) {
             float dtNorm = (diveCycle - 0.82f) / 0.18f;
             by = 1.48f - fastSin(dtNorm * 3.14159f) * 1.15f;
