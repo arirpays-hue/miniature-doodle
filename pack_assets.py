@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """
-Automatic Nintendo DS Asset Converter for Naval Battleship HD.
-Recursively finds any .zip or extracted naval_hd/ + naval_audio/ folders anywhere in the repo.
+Full-Catalog Nintendo DS NitroFS Asset Packer for Naval Battleship HD.
+Packs ALL 444 unique visual assets from naval_hd/ into nitrofiles/gfx.pak (RGB555)
+and ALL 133 audio assets from naval_audio/ into nitrofiles/sfx.pak (8-bit signed PCM 11025Hz),
+and generates source/asset_ids.h with compile-time GfxId and SfxId enums.
 """
-import os, sys, io, wave, struct, shutil, subprocess, zipfile
+import os, sys, io, re, wave, struct, shutil, subprocess, zipfile
 from PIL import Image
 
-OUT_H = os.path.join("source", "assets_data.h")
-OUT_C = os.path.join("source", "assets_data.c")
+OUT_DIR = "nitrofiles"
+OUT_GFX = os.path.join(OUT_DIR, "gfx.pak")
+OUT_SFX = os.path.join(OUT_DIR, "sfx.pak")
+OUT_H   = os.path.join("source", "asset_ids.h")
 
 class AssetSource:
     def __init__(self):
@@ -15,10 +19,9 @@ class AssetSource:
         self.zip_map = {}
         self.disk_map = {}
 
-        # 1. Scan all files on disk recursively (handles extracted folders anywhere in repo)
         zip_candidates = []
         for root, _, files in os.walk("."):
-            if ".git" in root or "build" in root.split(os.sep):
+            if ".git" in root or "build" in root.split(os.sep) or "nitrofiles" in root.split(os.sep):
                 continue
             for fn in files:
                 full = os.path.join(root, fn)
@@ -33,7 +36,6 @@ class AssetSource:
         if self.disk_map:
             print(f"[pack_assets] Found {len(self.disk_map)} extracted asset files on disk.")
 
-        # 2. Auto-discover any .zip anywhere in repo containing naval_hd or naval_audio
         for zp in sorted(zip_candidates):
             try:
                 zf = zipfile.ZipFile(zp, "r")
@@ -41,6 +43,8 @@ class AssetSource:
                 if any("naval_hd/" in n.replace("\\", "/") or "naval_audio/" in n.replace("\\", "/") for n in names):
                     self.zf = zf
                     for n in names:
+                        if n.endswith("/"):
+                            continue
                         norm = n.replace("\\", "/")
                         for key in ("naval_hd/", "naval_audio/"):
                             idx = norm.find(key)
@@ -57,7 +61,11 @@ class AssetSource:
             print("[pack_assets] ERROR: Could not find naval_hd/ or naval_audio/ or any asset .zip!")
             print("[pack_assets] Files in repo root:", sorted(os.listdir(".")))
 
-    def _read_exact(self, rel):
+    def list_all(self):
+        return sorted(set(self.disk_map.keys()) | set(self.zip_map.keys()))
+
+    def read(self, rel_path):
+        rel = rel_path.replace("\\", "/")
         if rel in self.disk_map:
             with open(self.disk_map[rel], "rb") as f:
                 return f.read()
@@ -65,27 +73,67 @@ class AssetSource:
             return self.zf.read(self.zip_map[rel])
         return None
 
-    def read(self, rel_path):
-        rel = rel_path.replace("\\", "/")
-        data = self._read_exact(rel)
-        if data is not None:
-            return data
-        if rel.endswith(".png"):
-            return self._read_exact(rel[:-4] + ".webp")
-        if rel.endswith(".webp"):
-            return self._read_exact(rel[:-5] + ".png")
-        return None
-
     def close(self):
         if self.zf:
             self.zf.close()
 
+def sanitize_id(name):
+    return re.sub(r"[^A-Za-z0-9_]", "_", name).upper()
+
 def rgb8_to_nds15(r, g, b):
     return 0x8000 | ((r >> 3) & 31) | (((g >> 3) & 31) << 5) | (((b >> 3) & 31) << 10)
 
-def convert_sprite(raw_bytes, dst_w, dst_h, crop_bbox=True, opaque_tile=False, alpha_thresh=96):
-    if raw_bytes is None:
-        return [0] * (dst_w * dst_h), False
+def target_spec_for_gfx(stem):
+    if stem.startswith("seabed_") and not stem.startswith("seabed_prop_"):
+        return 64, 64, False, True
+    if stem in ("tex_ocean_deep", "vfx_seabed_caustics"):
+        return 64, 64, False, True
+    if "ship_carrier" in stem: return 96, 22, True, False
+    if "ship_battleship" in stem: return 82, 18, True, False
+    if "ship_destroyer" in stem: return 64, 16, True, False
+    if "ship_submarine" in stem: return 64, 16, True, False
+    if "ship_corvette" in stem: return 44, 15, True, False
+    if "ship_gunboat" in stem: return 24, 14, True, False
+    if stem.startswith("env_cloud_"): return 44, 28, True, False
+    if stem.startswith("env_ice_drift_"): return 20, 16, True, False
+    if stem.startswith("env_"): return 34, 34, True, False
+    if stem in ("obj_island", "obj_island_atoll", "obj_iceberg", "obj_island_volcano", "obj_island_cliff",
+                "obj_radar_rig", "obj_lighthouse_rock", "obj_reef_shoal", "obj_wind_turbine_rig"):
+        return 34, 34, True, False
+    if stem.startswith("seabed_prop_"): return 22, 22, True, False
+    if stem in ("obj_arctic_icebreaker", "obj_cargo_tanker", "obj_sailing_schooner", "obj_tropical_catamaran", "obj_fuel_barge"):
+        return 26, 14, True, False
+    if stem in ("obj_rhib_patrol", "obj_heli_body", "obj_heli_rotor", "obj_satellite", "enemy_satellite"):
+        return 20, 14, True, False
+    if stem in ("vfx_fighter_jet", "enemy_jet"): return 26, 18, True, False
+    if stem.startswith("obj_"): return 18, 18, True, False
+    if "torpedo" in stem: return 16, 6, True, False
+    if "bomb" in stem: return 10, 10, True, False
+    if "missile" in stem or "rocket" in stem: return 16, 8, True, False
+    if stem.startswith("enemy_"): return 18, 18, True, False
+    if stem.startswith("vfx_exp_") or stem == "vfx_explosion": return 26, 26, True, False
+    if stem.startswith("vfx_splash_") or stem == "vfx_water_splash": return 22, 22, True, False
+    if stem.startswith("vfx_fire_"): return 16, 16, True, False
+    if stem.startswith("vfx_missile_launch_"): return 20, 20, True, False
+    if stem.startswith("vfx_missile_flame_") or stem == "vfx_thruster_plume": return 14, 10, True, False
+    if stem.startswith("vfx_missile_smoke_") or stem == "vfx_smoke_plume": return 14, 14, True, False
+    if stem.startswith("vfx_miss_"): return 18, 18, True, False
+    if stem.startswith("vfx_snowflake_"): return 8, 8, True, False
+    if stem == "vfx_lightning_bolt": return 22, 44, True, False
+    if stem == "vfx_rain_streak": return 6, 16, True, False
+    if stem in ("vfx_mist_bank", "vfx_ship_wake", "vfx_sinking_foam", "vfx_oil_slick", "vfx_sonar_wave", "vfx_shockwave_ring"):
+        return 28, 28, True, False
+    if stem.startswith("vfx_"): return 18, 18, True, False
+    if stem.startswith("anim_dolphin_"): return 20, 14, True, False
+    if stem.startswith("anim_") or stem.startswith("bird_"): return 14, 12, True, False
+    if stem.startswith("fish_"): return 10, 8, True, False
+    if "whale" in stem and "shark" not in stem: return 26, 16, True, False
+    if "whaleshark" in stem or "orca" in stem or "oarfish" in stem: return 24, 14, True, False
+    if "school" in stem or "tropical_fish" in stem: return 22, 16, True, False
+    if stem in ("wildlife_crab", "wildlife_lobster", "wildlife_nautilus"): return 12, 12, True, False
+    return 18, 14, True, False
+
+def convert_image_rgb555(raw_bytes, dst_w, dst_h, crop_bbox, opaque_tile, alpha_thresh=92):
     im = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
     if crop_bbox and not opaque_tile:
         bbox = im.getbbox()
@@ -93,15 +141,16 @@ def convert_sprite(raw_bytes, dst_w, dst_h, crop_bbox=True, opaque_tile=False, a
             im = im.crop(bbox)
     im = im.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
     px = list(im.getdata())
-    out = []
+    buf = bytearray(dst_w * dst_h * 2)
+    off = 0
     for (r, g, b, a) in px:
-        if not opaque_tile and a < alpha_thresh:
-            out.append(0)
-        else:
-            out.append(rgb8_to_nds15(r, g, b))
-    return out, True
+        v = 0 if (not opaque_tile and a < alpha_thresh) else rgb8_to_nds15(r, g, b)
+        buf[off] = v & 0xFF
+        buf[off + 1] = (v >> 8) & 0xFF
+        off += 2
+    return bytes(buf)
 
-def decode_wav_to_pcm8(raw_bytes, target_hz, max_sec):
+def decode_wav_pcm8(raw_bytes, target_hz, max_sec):
     try:
         with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
             ch = wf.getnchannels()
@@ -121,11 +170,12 @@ def decode_wav_to_pcm8(raw_bytes, target_hz, max_sec):
         return None
     if not mono:
         return None
-    max_in = int(min(len(mono), sr * max_sec))
-    mono = mono[:max_in]
+    mono = mono[:int(min(len(mono), sr * max_sec))]
     out_len = max(64, int(len(mono) * target_hz / float(sr)))
-    out_f = []
+    # Keep 4-byte aligned for clean DMA/ARM7 reads
+    out_len = (out_len + 3) & ~3
     step = (len(mono) - 1) / float(max(1, out_len - 1))
+    out_f = []
     peak = 0.001
     for i in range(out_len):
         pos = i * step
@@ -136,205 +186,158 @@ def decode_wav_to_pcm8(raw_bytes, target_hz, max_sec):
         av = abs(v)
         if av > peak: peak = av
         out_f.append(v)
-    gain = min(1.8, 0.92 / peak)
-    return [max(-127, min(127, int(round(v * gain * 124.0)))) for v in out_f]
+    gain = min(1.85, 0.92 / peak)
+    return bytes((max(-127, min(127, int(round(v * gain * 124.0)))) & 0xFF) for v in out_f)
 
-def decode_audio_any(src, rel_paths, target_hz, max_sec):
-    ffmpeg = shutil.which("ffmpeg")
-    for rp in rel_paths:
-        raw = src.read(rp)
-        if raw is None:
-            continue
-        if rp.lower().endswith(".wav"):
-            pcm = decode_wav_to_pcm8(raw, target_hz, max_sec)
-            if pcm:
-                return pcm, rp
-        elif rp.lower().endswith(".mp3") and ffmpeg:
-            try:
-                cmd = [
-                    ffmpeg, "-hide_banner", "-loglevel", "error",
-                    "-i", "pipe:0", "-t", f"{max_sec:.2f}",
-                    "-ac", "1", "-ar", str(target_hz), "-f", "s8", "pipe:1"
-                ]
-                res = subprocess.run(cmd, input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-                data = res.stdout
-                if len(data) >= 64:
-                    pcm = [b - 256 if b >= 128 else b for b in data]
-                    pk = max(1, max(abs(x) for x in pcm))
-                    if pk < 105:
-                        sc = min(1.8, 118.0 / pk)
-                        pcm = [max(-127, min(127, int(x * sc))) for x in pcm]
-                    return pcm, rp
-            except Exception as e:
-                print(f"[pack_assets] ffmpeg decode failed for {rp}: {e}")
-    return None, None
-
-def write_u16_array(f, name, arr):
-    f.write(f"const uint16_t {name}[{len(arr)}] = {{\n")
-    for i in range(0, len(arr), 16):
-        chunk = ",".join(f"0x{v:04X}" for v in arr[i:i+16])
-        f.write("  " + chunk + ",\n")
-    f.write("};\n\n")
-
-def write_i8_array(f, name, arr):
-    f.write(f"const int8_t {name}[{len(arr)}] = {{\n")
-    for i in range(0, len(arr), 20):
-        chunk = ",".join(str(v) for v in arr[i:i+20])
-        f.write("  " + chunk + ",\n")
-    f.write("};\n\n")
+def decode_audio_pcm8(raw_bytes, ext_l, target_hz, max_sec, ffmpeg_bin):
+    if ext_l == ".wav":
+        return decode_wav_pcm8(raw_bytes, target_hz, max_sec)
+    if ext_l == ".mp3" and ffmpeg_bin:
+        try:
+            cmd = [
+                ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                "-i", "pipe:0", "-t", f"{max_sec:.2f}",
+                "-ac", "1", "-ar", str(target_hz), "-f", "s8", "pipe:1"
+            ]
+            res = subprocess.run(cmd, input=raw_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            data = res.stdout
+            if len(data) >= 64:
+                signed = [b - 256 if b >= 128 else b for b in data]
+                pk = max(1, max(abs(x) for x in signed))
+                if pk < 105:
+                    sc = min(1.85, 118.0 / pk)
+                    signed = [max(-127, min(127, int(x * sc))) for x in signed]
+                while len(signed) % 4 != 0:
+                    signed.append(0)
+                return bytes((x & 0xFF) for x in signed)
+        except Exception as e:
+            print(f"[pack_assets] ffmpeg error: {e}")
+    return None
 
 def main():
     os.makedirs("source", exist_ok=True)
+    os.makedirs(OUT_DIR, exist_ok=True)
     src = AssetSource()
+    all_paths = src.list_all()
 
-    SPRITES = [
-        ("spr_p_carrier",       "naval_hd/ship_carrier.png",           96, 22, True, False),
-        ("spr_p_carrier_sunk",  "naval_hd/ship_carrier_sunk.png",      96, 22, True, False),
-        ("spr_p_battleship",    "naval_hd/ship_battleship.png",        82, 18, True, False),
-        ("spr_p_battleship_s",  "naval_hd/ship_battleship_sunk.png",   82, 18, True, False),
-        ("spr_p_destroyer",     "naval_hd/ship_destroyer.png",         64, 16, True, False),
-        ("spr_p_destroyer_s",   "naval_hd/ship_destroyer_sunk.png",    64, 16, True, False),
-        ("spr_p_submarine",     "naval_hd/ship_submarine.png",         64, 16, True, False),
-        ("spr_p_submarine_s",   "naval_hd/ship_submarine_sunk.png",    64, 16, True, False),
-        ("spr_p_corvette",      "naval_hd/ship_corvette.png",          44, 15, True, False),
-        ("spr_p_corvette_s",    "naval_hd/ship_corvette_sunk.png",     44, 15, True, False),
-        ("spr_p_gunboat",       "naval_hd/ship_gunboat.png",           24, 14, True, False),
-        ("spr_p_gunboat_s",     "naval_hd/ship_gunboat_sunk.png",      24, 14, True, False),
-        ("spr_e_carrier",       "naval_hd/enemy_ship_carrier.png",         96, 22, True, False),
-        ("spr_e_carrier_sunk",  "naval_hd/enemy_ship_carrier_sunk.png",    96, 22, True, False),
-        ("spr_e_battleship",    "naval_hd/enemy_ship_battleship.png",      82, 18, True, False),
-        ("spr_e_battleship_s",  "naval_hd/enemy_ship_battleship_sunk.png", 82, 18, True, False),
-        ("spr_e_destroyer",     "naval_hd/enemy_ship_destroyer.png",       64, 16, True, False),
-        ("spr_e_destroyer_s",   "naval_hd/enemy_ship_destroyer_sunk.png",  64, 16, True, False),
-        ("spr_e_submarine",     "naval_hd/enemy_ship_submarine.png",       64, 16, True, False),
-        ("spr_e_submarine_s",   "naval_hd/enemy_ship_submarine_sunk.png",  64, 16, True, False),
-        ("spr_e_corvette",      "naval_hd/enemy_ship_corvette.png",        44, 15, True, False),
-        ("spr_e_corvette_s",    "naval_hd/enemy_ship_corvette_sunk.png",   44, 15, True, False),
-        ("spr_e_gunboat",       "naval_hd/enemy_ship_gunboat.png",         24, 14, True, False),
-        ("spr_e_gunboat_s",     "naval_hd/enemy_ship_gunboat_sunk.png",    24, 14, True, False),
-        ("spr_mine",            "naval_hd/obj_sea_mine.png",           18, 18, True, False),
-        ("spr_crate",           "naval_hd/obj_supply_crate.png",       18, 14, True, False),
-        ("spr_jet_p",           "naval_hd/vfx_fighter_jet.png",        26, 18, True, False),
-        ("spr_jet_e",           "naval_hd/enemy_jet.png",              26, 18, True, False),
-        ("spr_missile_p",       "naval_hd/proj_cruise_missile.png",    16,  7, True, False),
-        ("spr_missile_e",       "naval_hd/enemy_cruise_missile.png",   16,  8, True, False),
-        ("spr_torp_p",          "naval_hd/proj_torpedo.png",           16,  6, True, False),
-        ("spr_torp_e",          "naval_hd/enemy_torpedo.png",          16,  6, True, False),
-        ("spr_satellite",       "naval_hd/obj_satellite.png",          20, 12, True, False),
-        ("spr_miss_ring",       "naval_hd/vfx_miss_ring.png",          18, 18, True, False),
-        ("spr_isl_tropical",    "naval_hd/obj_island.png",             32, 32, True, False),
-        ("spr_isl_iceberg",     "naval_hd/obj_iceberg.png",            32, 32, True, False),
-        ("spr_isl_volcano",     "naval_hd/obj_island_volcano.png",     32, 32, True, False),
-        ("spr_isl_cliff",       "naval_hd/obj_island_cliff.png",       32, 32, True, False),
-        ("spr_isl_atoll",       "naval_hd/obj_island_atoll.png",       32, 32, True, False),
-        ("spr_exp_0",           "naval_hd/vfx_exp_0.png",              26, 26, True, False),
-        ("spr_exp_1",           "naval_hd/vfx_exp_2.png",              26, 26, True, False),
-        ("spr_exp_2",           "naval_hd/vfx_exp_4.png",              26, 26, True, False),
-        ("spr_exp_3",           "naval_hd/vfx_exp_6.png",              26, 26, True, False),
-        ("spr_fire_0",          "naval_hd/vfx_fire_0.png",             16, 16, True, False),
-        ("spr_fire_1",          "naval_hd/vfx_fire_2.png",             16, 16, True, False),
-        ("spr_fire_2",          "naval_hd/vfx_fire_4.png",             16, 16, True, False),
-        ("spr_fire_3",          "naval_hd/vfx_fire_6.png",             16, 16, True, False),
-        ("spr_splash_0",        "naval_hd/vfx_splash_1.png",           22, 22, True, False),
-        ("spr_splash_1",        "naval_hd/vfx_splash_3.png",           22, 22, True, False),
-        ("spr_splash_2",        "naval_hd/vfx_splash_5.png",           22, 22, True, False),
-        ("spr_splash_3",        "naval_hd/vfx_splash_7.png",           22, 22, True, False),
-        ("spr_whale_0",         "naval_hd/wildlife_whale_0.png",       26, 16, True, False),
-        ("spr_whale_1",         "naval_hd/wildlife_whale_2.png",       26, 16, True, False),
-        ("spr_shark_0",         "naval_hd/wildlife_shark_0.png",       22, 12, True, False),
-        ("spr_shark_1",         "naval_hd/wildlife_shark_2.png",       22, 12, True, False),
-        ("spr_manta_0",         "naval_hd/wildlife_manta_0.png",       18, 16, True, False),
-        ("spr_manta_1",         "naval_hd/wildlife_manta_2.png",       18, 16, True, False),
-        ("spr_dolphin_0",       "naval_hd/anim_dolphin_2.png",         20, 14, True, False),
-        ("spr_dolphin_1",       "naval_hd/anim_dolphin_5.png",         20, 14, True, False),
-        ("spr_seagull_0",       "naval_hd/anim_seagull_0.png",         14, 12, True, False),
-        ("spr_seagull_1",       "naval_hd/anim_seagull_4.png",         14, 12, True, False),
-        ("spr_fish",            "naval_hd/fish_tuna_straight.webp",    12,  8, True, False),
-        ("tex_ocean_deep",      "naval_hd/tex_ocean_deep.jpg",         64, 64, False, True),
-        ("tex_caustics",        "naval_hd/vfx_seabed_caustics.jpg",    64, 64, False, True),
-        ("tex_sb_tropical",     "naval_hd/seabed_tropical.jpg",        64, 64, False, True),
-        ("tex_sb_arctic",       "naval_hd/seabed_arctic.jpg",          64, 64, False, True),
-        ("tex_sb_medit",        "naval_hd/seabed_mediterranean.jpg",   64, 64, False, True),
-        ("tex_sb_fjord",        "naval_hd/seabed_fjord.jpg",           64, 64, False, True),
-        ("tex_sb_desert",       "naval_hd/seabed_desert.jpg",          64, 64, False, True),
-        ("tex_sb_volcanic",     "naval_hd/seabed_volcanic.jpg",        64, 64, False, True),
-        ("tex_sb_biolum",       "naval_hd/seabed_biolum.jpg",          64, 64, False, True),
-        ("tex_sb_reef",         "naval_hd/seabed_barrier_reef.webp",   64, 64, False, True),
-        ("tex_sb_atlantis",     "naval_hd/seabed_atlantis.webp",       64, 64, False, True),
-        ("tex_sb_atlantic",     "naval_hd/seabed_atlantic.jpg",        64, 64, False, True),
-    ]
+    # 1. Discover ALL unique visual stems in naval_hd/ (prefer .webp over .png just like Kotlin)
+    hd_map = {}
+    for p in all_paths:
+        if not p.startswith("naval_hd/"):
+            continue
+        fn = p.split("/", 1)[1]
+        stem, ext = os.path.splitext(fn)
+        ext_l = ext.lower()
+        if ext_l not in (".png", ".webp", ".jpg", ".jpeg"):
+            continue
+        if stem not in hd_map or ext_l == ".webp":
+            hd_map[stem] = p
 
-    AUDIOS = [
-        ("sfx_amb_ocean",     ["naval_audio/amb_ocean_calm.wav"],                             6000, 3.5),
-        ("sfx_amb_storm",     ["naval_audio/amb_storm_rain.wav"],                             6000, 3.0),
-        ("sfx_win",           ["naval_audio/env_victory_fanfare.wav"],                        8000, 1.9),
-        ("sfx_lose",          ["naval_audio/env_defeat_horn.wav"],                            8000, 1.9),
-        ("sfx_sink_groan",    ["naval_audio/env_sinking_hull_groan.wav"],                     8000, 1.8),
-        ("sfx_jet_fly",       ["naval_audio/env_distant_jet_flyover.wav"],                    8000, 1.6),
-        ("sfx_sonar_echo",    ["naval_audio/env_underwater_sonar_echo.wav"],                  8000, 1.3),
-        ("sfx_splash",        ["naval_audio/env_predation_splash.wav"],                       8000, 0.85),
-        ("sfx_seagull",       ["naval_audio/env_seagull_call.wav"],                           8000, 1.1),
-        ("sfx_whale",         ["naval_audio/env_whale_song.wav"],                             7000, 1.6),
-        ("sfx_rad_start",     ["naval_audio/radio_start_01.mp3", "naval_audio/comms_roger_launch.wav"],      7500, 3.0),
-        ("sfx_rad_hit1",      ["naval_audio/radio_hit_01.mp3", "naval_audio/comms_hit_target.wav"],          7500, 2.8),
-        ("sfx_rad_hit2",      ["naval_audio/radio_hit_03.mp3", "naval_audio/comms_direct_hit.wav"],          7500, 2.5),
-        ("sfx_rad_streak",    ["naval_audio/radio_streak_01.mp3", "naval_audio/comms_direct_hit.wav"],       7500, 2.8),
-        ("sfx_rad_sunk",      ["naval_audio/radio_sunk_01.mp3", "naval_audio/comms_target_sunk.wav"],        7500, 3.2),
-        ("sfx_rad_miss",      ["naval_audio/radio_miss_01.mp3", "naval_audio/comms_miss_splash.wav"],        7500, 2.4),
-        ("sfx_rad_launch",    ["naval_audio/radio_launch_02.mp3", "naval_audio/comms_roger_launch.wav"],     7500, 1.8),
-        ("sfx_rad_torp",      ["naval_audio/radio_torp_01.mp3", "naval_audio/comms_torpedo_away.wav"],       7500, 2.6),
-        ("sfx_rad_jets",      ["naval_audio/radio_jets_01.mp3", "naval_audio/comms_airstrike.wav"],          7500, 2.6),
-        ("sfx_rad_salvo",     ["naval_audio/radio_salvo_01.mp3", "naval_audio/comms_salvo_launch.wav"],      7500, 2.6),
-        ("sfx_rad_recon",     ["naval_audio/radio_recon_01.mp3", "naval_audio/comms_sonar_contact.wav"],     7500, 2.6),
-        ("sfx_rad_alert",     ["naval_audio/radio_alert_01.mp3", "naval_audio/comms_incoming_alert.wav"],    7500, 2.6),
-        ("sfx_rad_panic_hit", ["naval_audio/radio_panic_hit_01.mp3", "naval_audio/comms_incoming_alert.wav"],7500, 3.0),
-        ("sfx_rad_panic_sunk",["naval_audio/radio_panic_sunk_01.mp3","naval_audio/comms_incoming_alert.wav"],7500, 3.2),
-        ("sfx_rad_mine",      ["naval_audio/radio_mine_01.mp3", "naval_audio/comms_incoming_alert.wav"],     7500, 2.6),
-        ("sfx_rad_crate",     ["naval_audio/radio_crate_01.mp3", "naval_audio/comms_roger_launch.wav"],      7500, 2.4),
-    ]
+    # 2. Discover ALL audio files in naval_audio/
+    au_map = {}
+    for p in all_paths:
+        if not p.startswith("naval_audio/"):
+            continue
+        fn = p.split("/", 1)[1]
+        stem, ext = os.path.splitext(fn)
+        ext_l = ext.lower()
+        if ext_l not in (".wav", ".mp3"):
+            continue
+        if stem in au_map:
+            old_p = au_map.pop(stem)
+            old_ext = os.path.splitext(old_p)[1].lower().lstrip(".")
+            au_map[f"{stem}_{old_ext}"] = old_p
+            au_map[f"{stem}_{ext_l.lstrip('.')}"] = p
+        else:
+            au_map[stem] = p
 
-    gfx_bytes = 0
-    sfx_bytes = 0
-    gfx_loaded = 0
-    sfx_loaded = 0
+    if not hd_map or not au_map:
+        print(f"[pack_assets] FATAL: Found {len(hd_map)} images and {len(au_map)} audio files. Upload מודלים ושמע.zip to the repo!")
+        src.close()
+        sys.exit(1)
 
-    with open(OUT_H, "w", encoding="utf-8") as fh, open(OUT_C, "w", encoding="utf-8") as fc:
-        fh.write("#pragma once\n#include <stdint.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
-        fh.write("typedef struct { const uint16_t* data; uint16_t w; uint16_t h; uint8_t valid; } NdsSprite;\n")
-        fh.write("typedef struct { const int8_t* data; uint32_t len; uint16_t rate; uint8_t valid; } NdsSound;\n\n")
-        fc.write("#include \"assets_data.h\"\n\n")
+    gfx_stems = sorted(hd_map.keys())
+    sfx_stems = sorted(au_map.keys())
 
-        for (cname, path, w, h, crop, opaque) in SPRITES:
-            raw = src.read(path)
-            arr, ok = convert_sprite(raw, w, h, crop_bbox=crop, opaque_tile=opaque)
-            if ok:
-                gfx_loaded += 1
-                gfx_bytes += len(arr) * 2
-                write_u16_array(fc, cname + "_px", arr)
-                fc.write(f"const NdsSprite {cname} = {{ {cname}_px, {w}, {h}, 1 }};\n\n")
-            else:
-                fc.write(f"const NdsSprite {cname} = {{ 0, {w}, {h}, 0 }};\n\n")
-            fh.write(f"extern const NdsSprite {cname};\n")
+    # 3. Build nitrofiles/gfx.pak
+    gfx_entries = []
+    gfx_blobs = []
+    cur_off = 8 + len(gfx_stems) * 12  # magic(4) + count(4) + count*(offset4,w2,h2,flags2,pad2)
+    gfx_ok = 0
+    for stem in gfx_stems:
+        w, h, crop, opaque = target_spec_for_gfx(stem)
+        raw = src.read(hd_map[stem])
+        blob = convert_image_rgb555(raw, w, h, crop, opaque)
+        flags = 1 if opaque else 0
+        gfx_entries.append((cur_off, w, h, flags))
+        gfx_blobs.append(blob)
+        cur_off += len(blob)
+        gfx_ok += 1
 
-        fh.write("\n")
-        for (cname, paths, hz, max_sec) in AUDIOS:
-            pcm, used = decode_audio_any(src, paths, hz, max_sec)
-            if pcm:
-                sfx_loaded += 1
-                sfx_bytes += len(pcm)
-                write_i8_array(fc, cname + "_pcm", pcm)
-                fc.write(f"const NdsSound {cname} = {{ {cname}_pcm, {len(pcm)}u, {hz}, 1 }};\n\n")
-            else:
-                fc.write(f"const NdsSound {cname} = {{ 0, 0u, {hz}, 0 }};\n\n")
-            fh.write(f"extern const NdsSound {cname};\n")
+    with open(OUT_GFX, "wb") as fg:
+        fg.write(struct.pack("<4sI", b"NGFX", len(gfx_entries)))
+        for (off, w, h, flags) in gfx_entries:
+            fg.write(struct.pack("<IHHHH", off, w, h, flags, 0))
+        for blob in gfx_blobs:
+            fg.write(blob)
 
-        fh.write("\n#ifdef __cplusplus\n}\n#endif\n")
+    # 4. Build nitrofiles/sfx.pak
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        print("[pack_assets] WARNING: ffmpeg not found; MP3 radio voices will be skipped unless ffmpeg is installed.")
+    sfx_entries = []
+    sfx_blobs = []
+    cur_off = 8 + len(sfx_stems) * 12  # magic(4) + count(4) + count*(offset4,len4,rate2,flags2)
+    sfx_ok = 0
+    for stem in sfx_stems:
+        p = au_map[stem]
+        ext_l = os.path.splitext(p)[1].lower()
+        # Tune sample rate & max duration so all 133 clips fit nicely in NitroFS + RAM buffers:
+        # amb_* (<=70KB), env_*/comms_* (<=46KB), radio_* (<=124KB)
+        if stem.startswith("amb_"):
+            hz, max_s = 11025, 6.2
+        elif stem.startswith("radio_") or stem == "comms_hit_target_mp3":
+            hz, max_s = 11025, 11.0
+        else:
+            hz, max_s = 11025, 4.1
+        raw = src.read(p)
+        pcm = decode_audio_pcm8(raw, ext_l, hz, max_s, ffmpeg_bin)
+        if pcm and len(pcm) >= 64:
+            sfx_entries.append((cur_off, len(pcm), hz, 1))
+            sfx_blobs.append(pcm)
+            cur_off += len(pcm)
+            sfx_ok += 1
+        else:
+            sfx_entries.append((0, 0, hz, 0))
+
+    with open(OUT_SFX, "wb") as fs:
+        fs.write(struct.pack("<4sI", b"NSFX", len(sfx_entries)))
+        for (off, ln, rate, flags) in sfx_entries:
+            fs.write(struct.pack("<IIHH", off, ln, rate, flags))
+        for blob in sfx_blobs:
+            fs.write(blob)
+
+    # 5. Write source/asset_ids.h
+    with open(OUT_H, "w", encoding="utf-8") as fh:
+        fh.write("#pragma once\n#include <stdint.h>\n\n")
+        fh.write("enum GfxId : int16_t {\n")
+        fh.write("    GFX_NONE = -1,\n")
+        for idx, stem in enumerate(gfx_stems):
+            fh.write(f"    GFX_{sanitize_id(stem)} = {idx},\n")
+        fh.write(f"    GFX_COUNT = {len(gfx_stems)}\n")
+        fh.write("};\n\n")
+
+        fh.write("enum SfxId : int16_t {\n")
+        fh.write("    SFX_NONE = -1,\n")
+        for idx, stem in enumerate(sfx_stems):
+            fh.write(f"    SFX_{sanitize_id(stem)} = {idx},\n")
+        fh.write(f"    SFX_COUNT = {len(sfx_stems)}\n")
+        fh.write("};\n")
 
     src.close()
-    total_kb = (gfx_bytes + sfx_bytes) / 1024.0
-    print(f"[pack_assets] Done! GFX: {gfx_loaded}/{len(SPRITES)} ({gfx_bytes/1024:.1f} KB) | Audio: {sfx_loaded}/{len(AUDIOS)} ({sfx_bytes/1024:.1f} KB) | Total: {total_kb:.1f} KB")
-    if gfx_loaded == 0:
-        sys.exit(1)
+    gfx_kb = os.path.getsize(OUT_GFX) / 1024.0
+    sfx_kb = os.path.getsize(OUT_SFX) / 1024.0
+    print(f"[pack_assets] Done! GFX: {gfx_ok}/{len(gfx_stems)} ({gfx_kb:.1f} KB) | Audio: {sfx_ok}/{len(sfx_stems)} ({sfx_kb:.1f} KB) | Total NitroFS: {(gfx_kb+sfx_kb)/1024.0:.2f} MB")
 
 if __name__ == "__main__":
     main()
