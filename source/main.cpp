@@ -847,9 +847,58 @@ static GfxId fishGfxFor(int schoolKind, int pose) {
 
 
 // =========================================================================
-// CINEMATIC 3D CAMERA + BULLET-TIME SLOW-MO + ZOOM/PAN ENGINE
+// CINEMATIC 3D CAMERA + 16 MISSILE-ZOOM SITUATIONS + BULLET-TIME SLOW-MO
 // =========================================================================
 enum CamMode { CAM_TACTICAL = 0, CAM_MISSILE_FOLLOW, CAM_IMPACT_SLOWMO, CAM_RETURN };
+
+enum MissileZoomSit : uint8_t {
+    MZS_NONE = 0,
+    MZS_VLS_BOOST,       // 01. VLS launch & booster ignition
+    MZS_STAGE_SEP,       // 02. Booster stage separation & tumble
+    MZS_MACH_CONE,       // 03. Supersonic cruise & Prandtl-Glauert Mach cone
+    MZS_HIGH_G_BANK,     // 04. High-G evasive banking curve
+    MZS_CLOUD_PIERCE,    // 05. Cloud/fog occlusion flash
+    MZS_STORM_TURB,      // 06. Storm turbulence, rain & lightning jitter
+    MZS_THERMAL_FLIR,    // 07. Thermal FLIR (IR) optical lock
+    MZS_FLARE_COUNTER,   // 08. Enemy decoy flare countermeasures
+    MZS_FLAK_DAMAGE,     // 09. AA flak graze, sparks & engine dark smoke
+    MZS_TERMINAL_DIVE,   // 10. Steep terminal nose-dive & aero heat glow
+    MZS_SEA_SKIM,        // 11. Low sea-skimming approach & hydro-spray wake
+    MZS_DIRECT_HIT,      // 12. Direct armor hit (Bullet-Time)
+    MZS_KILL_CAM,        // 13. Fatal ship-sinking Kill-Cam
+    MZS_MINE_CHAIN,      // 14. Sea mine 3x3 chain detonation
+    MZS_CRATE_HIT,       // 15. Supply crate hit & repair/reload
+    MZS_SPLASH_MISS      // 16. Hydro-splash miss
+};
+
+enum ZoomCamAngle : uint8_t {
+    ZCA_CHASE = 0,       // Over-the-shoulder dynamic tail chase
+    ZCA_NOSE_DIVE,       // High dramatic plunge tracking
+    ZCA_SIDE_TRACK,      // Long-range telephoto optical side track
+    ZCA_FLIR_LOCK        // Tight Thermal FLIR (IR) target lock
+};
+
+static const char* MZS_LABEL[17] = {
+    "MISSILE FOLLOW-CAM",
+    "01:VLS BOOST IGNITION",
+    "02:BOOSTER SEPARATION",
+    "03:SUPERSONIC MACH CONE",
+    "04:HIGH-G EVASIVE BANK",
+    "05:CLOUD OCCLUSION!",
+    "06:STORM TURBULENCE!",
+    "07:THERMAL FLIR (IR)",
+    "08:FLARE COUNTERMEASURES",
+    "09:AA FLAK GRAZE!",
+    "10:TERMINAL NOSE-DIVE",
+    "11:SEA-SKIM HYDRO LOCK",
+    "12:DIRECT ARMOR HIT!",
+    "13:FATAL KILL-CAM!",
+    "14:SEA MINE 3X3 CHAIN!",
+    "15:SUPPLY CRATE HIT!",
+    "16:HYDRO-SPLASH MISS!"
+};
+
+static const char* ZCA_LABEL[4] = { "CHASE", "DIVE", "OPTIC", "FLIR" };
 
 struct Camera3D {
     CamMode mode = CAM_TACTICAL;
@@ -865,11 +914,20 @@ struct Camera3D {
     float tgtX = 0.0f, tgtY = 0.0f, tgtZ = 0.35f;
 
     int   trackMissileIdx = -1;
+    MissileZoomSit curSit = MZS_NONE;
+    ZoomCamAngle   zoomAngle = ZCA_CHASE;
+    bool  flirActive = false;
+    float cloudWash = 0.0f;
+    float zoomJitter = 0.0f;
+    float telemAlt = 0.0f;
+    float telemMach = 1.0f;
+    float telemZoomX = 40.0f;
+
     float impactX = 0.0f, impactZ = 0.0f;
     float impactTimer = 0.0f;
     float impactDur = 1.0f;
     float returnTimer = 0.0f;
-    float timeScale = 1.0f;    // Drops to 0.22f during bullet-time impact slow-mo!
+    float timeScale = 1.0f;    // Drops to 0.20-0.34f during bullet-time impact slow-mo!
     float letterbox = 0.0f;
 
     void computeTacticalPose(float& outEx, float& outEy, float& outEz,
@@ -896,6 +954,10 @@ struct Camera3D {
     void snapToTactical() {
         mode = CAM_TACTICAL;
         trackMissileIdx = -1;
+        curSit = MZS_NONE;
+        flirActive = false;
+        cloudWash = 0.0f;
+        zoomJitter = 0.0f;
         impactTimer = 0.0f;
         returnTimer = 0.0f;
         timeScale = 1.0f;
@@ -908,10 +970,20 @@ struct Camera3D {
         if (targetZoom <= 1.05f) { panX *= 0.65f; panZ *= 0.65f; }
     }
 
+    void cycleZoomAngle(int dir) {
+        int a = ((int)zoomAngle + dir + 4) & 3;
+        zoomAngle = (ZoomCamAngle)a;
+        flirActive = (zoomAngle == ZCA_FLIR_LOCK);
+    }
+
     void cancelCinematic() {
         if (mode != CAM_TACTICAL) {
             mode = CAM_RETURN;
             trackMissileIdx = -1;
+            curSit = MZS_NONE;
+            flirActive = false;
+            cloudWash = 0.0f;
+            zoomJitter = 0.0f;
             impactTimer = 0.0f;
             returnTimer = 0.25f;
             timeScale = 1.0f;
@@ -923,7 +995,16 @@ static Camera3D gCam;
 
 struct Ship { int id; ShipClass cls; const char* name; int len; int c0, r0; bool horiz; float sinkAnim; };
 struct SeaFeature { int c, r; int kind; bool triggered; bool revealed; int turnsLeft; };
-struct Missile { bool active, enemy, salvo; float sx, sy, tx, ty; int tc, tr; float prog, dur, smokeAcc; };
+struct Missile {
+    bool active, enemy, salvo;
+    float sx, sy, tx, ty;
+    int tc, tr;
+    float prog, dur, smokeAcc;
+    float bankDir, arcPeak;
+    bool hasBoosterSep, hasMachCone, hasHighGBank, hasCloudPierce;
+    bool hasFlares, hasFlakGraze, hasSeaSkim;
+    bool didBoosterSep, didFlares, didCloudFlash, didSkimFx;
+};
 struct Torpedo { bool active, enemy; int col; float gy; int stopRow; bool hitTarget; };
 struct JetFlight { bool active, enemy; int row; int pendingCols[4]; int pendingCount; float prog; };
 struct SatSweep { bool active, enemy, doneReveal; float prog; };
@@ -1016,6 +1097,26 @@ struct NavalGame {
     float cellWorld() const { return BOARD_SPAN / (float)gridN; }
     float gridToWorldX(float gx) const { return -BOARD_HALF + gx * cellWorld(); }
     float gridToWorldZ(float gy) const { return -BOARD_HALF + gy * cellWorld(); }
+
+    void missilePos3D(const Missile& m, float p, float& outX, float& outY, float& outZ) const {
+        float bx = gridToWorldX(lerpf(m.sx, m.tx, p));
+        float bz = gridToWorldZ(lerpf(m.sy, m.ty, p));
+        float dx = gridToWorldX(m.tx) - gridToWorldX(m.sx);
+        float dz = gridToWorldZ(m.ty) - gridToWorldZ(m.sy);
+        float len = sqrtf(dx * dx + dz * dz);
+        if (len < 0.01f) len = 1.0f;
+        float sideX = -dz / len, sideZ = dx / len;
+
+        float curve = m.hasHighGBank ? (fastSin(p * 3.14159f) * 0.56f * m.bankDir) : 0.0f;
+        float baseY = fastSin(p * 3.14159f) * m.arcPeak + 0.16f;
+        if (m.hasSeaSkim && p > 0.62f) {
+            float sk = clampf((p - 0.62f) / 0.34f, 0.0f, 1.0f);
+            baseY = lerpf(baseY, 0.24f + fastSin(p * 24.0f) * 0.03f, sk);
+        }
+        outX = bx + sideX * curve;
+        outY = baseY;
+        outZ = bz + sideZ * curve;
+    }
 
     void shuffleSessionTheaters() {
         for (int i = 0; i < MAX_THEATERS; ++i) theaterOrder[i] = i;
@@ -1232,13 +1333,32 @@ struct NavalGame {
         }
 
         static const GfxId CORE_VFX[] = {
+            // Full 4-frame cruise & progressive dive missiles + zoom situation variants
             GFX_PROJ_CRUISE_MISSILE_0, GFX_PROJ_CRUISE_MISSILE_1,
-            GFX_PROJ_CRUISE_MISSILE_DIVE_0, GFX_PROJ_CRUISE_MISSILE_DIVE_2,
-            GFX_PROJ_SALVO_ROCKET_0, GFX_PROJ_SALVO_ROCKET_DIVE_0,
-            GFX_ENEMY_CRUISE_MISSILE_0, GFX_ENEMY_CRUISE_MISSILE_DIVE_0,
-            GFX_VFX_MISSILE_FLAME_0, GFX_VFX_MISSILE_FLAME_2,
+            GFX_PROJ_CRUISE_MISSILE_2, GFX_PROJ_CRUISE_MISSILE_3,
+            GFX_PROJ_CRUISE_MISSILE_DIVE_0, GFX_PROJ_CRUISE_MISSILE_DIVE_1,
+            GFX_PROJ_CRUISE_MISSILE_DIVE_2, GFX_PROJ_CRUISE_MISSILE_DIVE_3,
+            GFX_PROJ_CRUISE_MISSILE_BOOST_0, GFX_PROJ_CRUISE_MISSILE_BOOST_2,
+            GFX_PROJ_CRUISE_MISSILE_BANK_0,  GFX_PROJ_CRUISE_MISSILE_BANK_2,
+            GFX_PROJ_CRUISE_MISSILE_DAMAGED_0, GFX_PROJ_CRUISE_MISSILE_DAMAGED_2,
+            GFX_PROJ_SALVO_ROCKET_0, GFX_PROJ_SALVO_ROCKET_BOOST_0, GFX_PROJ_SALVO_ROCKET_DIVE_0,
+            GFX_ENEMY_CRUISE_MISSILE_0, GFX_ENEMY_CRUISE_MISSILE_BOOST_0,
+            GFX_ENEMY_CRUISE_MISSILE_DIVE_0, GFX_ENEMY_CRUISE_MISSILE_DIVE_2,
+            GFX_ENEMY_SALVO_ROCKET_0, GFX_ENEMY_SALVO_ROCKET_DIVE_0,
+            // Full 4-frame missile zoom VFX
+            GFX_VFX_MISSILE_FLAME_0, GFX_VFX_MISSILE_FLAME_1,
+            GFX_VFX_MISSILE_FLAME_2, GFX_VFX_MISSILE_FLAME_3,
+            GFX_VFX_THRUSTER_PLUME,
             GFX_VFX_MISSILE_LAUNCH_0, GFX_VFX_MISSILE_LAUNCH_1, GFX_VFX_MISSILE_LAUNCH_2, GFX_VFX_MISSILE_LAUNCH_3,
-            GFX_VFX_MISSILE_SMOKE_0, GFX_VFX_MISSILE_SMOKE_1,
+            GFX_VFX_MISSILE_SMOKE_0, GFX_VFX_MISSILE_SMOKE_1, GFX_VFX_MISSILE_SMOKE_2, GFX_VFX_MISSILE_SMOKE_3,
+            GFX_VFX_MISSILE_BOOSTER_SEP_0, GFX_VFX_MISSILE_BOOSTER_SEP_1, GFX_VFX_MISSILE_BOOSTER_SEP_2, GFX_VFX_MISSILE_BOOSTER_SEP_3,
+            GFX_VFX_MISSILE_MACH_CONE_0,   GFX_VFX_MISSILE_MACH_CONE_1,   GFX_VFX_MISSILE_MACH_CONE_2,   GFX_VFX_MISSILE_MACH_CONE_3,
+            GFX_VFX_MISSILE_FLARE_0,       GFX_VFX_MISSILE_FLARE_1,       GFX_VFX_MISSILE_FLARE_2,       GFX_VFX_MISSILE_FLARE_3,
+            GFX_VFX_MISSILE_HEAT_GLOW_0,   GFX_VFX_MISSILE_HEAT_GLOW_1,   GFX_VFX_MISSILE_HEAT_GLOW_2,   GFX_VFX_MISSILE_HEAT_GLOW_3,
+            GFX_VFX_MISSILE_DMG_SMOKE_0,   GFX_VFX_MISSILE_DMG_SMOKE_1,   GFX_VFX_MISSILE_DMG_SMOKE_2,   GFX_VFX_MISSILE_DMG_SMOKE_3,
+            GFX_VFX_MISSILE_WATER_SKIM_0,  GFX_VFX_MISSILE_WATER_SKIM_1,  GFX_VFX_MISSILE_WATER_SKIM_2,  GFX_VFX_MISSILE_WATER_SKIM_3,
+            GFX_VFX_EMBER_SPARK, GFX_VFX_MIST_BANK, GFX_VFX_RAIN_STREAK,
+            // Core combat & weather VFX
             GFX_VFX_EXP_0, GFX_VFX_EXP_1, GFX_VFX_EXP_2, GFX_VFX_EXP_3,
             GFX_VFX_EXP_4, GFX_VFX_EXP_5, GFX_VFX_EXP_6, GFX_VFX_EXP_7,
             GFX_VFX_SPLASH_0, GFX_VFX_SPLASH_2, GFX_VFX_SPLASH_4, GFX_VFX_SPLASH_6,
@@ -1415,15 +1535,68 @@ struct NavalGame {
     }
 
     int spawnMissile(float sx, float sy, int tc, int tr, bool enemy, bool salvo) {
+        const TheaterDef& th = curTheater();
+        WeatherType wx = th.wx[((int)wxPhase) & 3];
+        bool targetHasShip = false;
+        if (!enemy) {
+            for (int s = 0; s < enemyShipCount; ++s)
+                if (shipContains(enemyShips[s], tc, tr)) { targetHasShip = true; break; }
+        } else {
+            for (int s = 0; s < playerShipCount; ++s)
+                if (shipContains(playerShips[s], tc, tr)) { targetHasShip = true; break; }
+        }
+
         for (int i = 0; i < MAX_MISSILES; ++i) {
             if (!missiles[i].active) {
-                float dur = enemy ? (salvo ? 0.65f : 0.55f) : (salvo ? 0.85f : 0.78f);
-                missiles[i] = {true, enemy, salvo, sx, sy, tc + 0.5f, tr + 0.5f, tc, tr, 0.0f, dur, 0.0f};
-                spawnFx(enemy, 3, sx, sy, 1.35f, enemy, 0.20f);
+                float distG = sqrtf((tc + 0.5f - sx) * (tc + 0.5f - sx) + (tr + 0.5f - sy) * (tr + 0.5f - sy));
+                float dur = enemy ? (salvo ? 0.78f : 0.62f) : (salvo ? 1.05f : 0.96f);
+                bool doBoosterSep = !salvo;
+                bool doSeaSkim    = (!salvo && distG > 3.2f && rndInt(100) < 34);
+                bool doMachCone   = (!doSeaSkim && (salvo || rndInt(100) < 62));
+                bool doHighGBank  = (!salvo && rndInt(100) < 48);
+                bool doCloud      = (wx == WX_MIST || wx == WX_STORM || rndInt(100) < 28);
+                bool doFlares     = (targetHasShip && rndInt(100) < 75);
+                bool doFlak       = ((targetHasShip || wx == WX_STORM) && rndInt(100) < 38);
+                float bankDir     = (rndInt(2) == 0) ? 1.0f : -1.0f;
+                float arcPeak     = doSeaSkim ? 1.35f : (salvo ? 2.45f : 2.15f);
+
+                Missile& m = missiles[i];
+                m.active = true; m.enemy = enemy; m.salvo = salvo;
+                m.sx = sx; m.sy = sy; m.tx = tc + 0.5f; m.ty = tr + 0.5f;
+                m.tc = tc; m.tr = tr; m.prog = 0.0f; m.dur = dur; m.smokeAcc = 0.0f;
+                m.bankDir = bankDir; m.arcPeak = arcPeak;
+                m.hasBoosterSep = doBoosterSep; m.hasMachCone = doMachCone;
+                m.hasHighGBank = doHighGBank;   m.hasCloudPierce = doCloud;
+                m.hasFlares = doFlares;         m.hasFlakGraze = doFlak;
+                m.hasSeaSkim = doSeaSkim;
+                m.didBoosterSep = false; m.didFlares = false;
+                m.didCloudFlash = false; m.didSkimFx = false;
+
+                spawnFx(enemy, 3, sx, sy, 1.40f, enemy, 0.20f);
                 return i;
             }
         }
         return -1;
+    }
+
+    void beginMissileZoomCam(int missileIdx) {
+        if (!gCam.followEnabled || missileIdx < 0) return;
+        const TheaterDef& th = curTheater();
+        WeatherType wx = th.wx[((int)wxPhase) & 3];
+        gCam.mode = CAM_MISSILE_FOLLOW;
+        gCam.trackMissileIdx = missileIdx;
+        gCam.curSit = MZS_VLS_BOOST;
+        gCam.cloudWash = 0.0f;
+        gCam.zoomJitter = 0.0f;
+        gCam.timeScale = 1.0f;
+        // Auto-engage FLIR on Night/Aurora, otherwise preserve smooth chase or dive angle
+        if (wx == WX_NIGHT || wx == WX_AURORA) {
+            gCam.zoomAngle = ZCA_FLIR_LOCK;
+            gCam.flirActive = true;
+        } else {
+            gCam.zoomAngle = (ZoomCamAngle)(rndInt(3)); // CHASE / DIVE / OPTIC variety!
+            gCam.flirActive = false;
+        }
     }
 
     void resolvePlayerImpacts(const int* cols, const int* rows, int count, bool fromSpecial, bool suppressMissSplashes = false, bool suppressTurnEnd = false) {
@@ -1515,9 +1688,28 @@ struct NavalGame {
             gCam.trackMissileIdx = -1;
             gCam.impactX = gridToWorldX(focusC + 0.5f);
             gCam.impactZ = gridToWorldZ(focusR + 0.5f);
-            gCam.impactDur = (sunkShip || anyMine) ? 1.25f : (anyHit ? 1.00f : 0.72f);
+            if (sunkShip) {
+                gCam.curSit = MZS_KILL_CAM;
+                gCam.impactDur = 1.42f;
+                gCam.timeScale = 0.20f;
+            } else if (anyMine) {
+                gCam.curSit = MZS_MINE_CHAIN;
+                gCam.impactDur = 1.32f;
+                gCam.timeScale = 0.22f;
+            } else if (anyCrate && !anyHit) {
+                gCam.curSit = MZS_CRATE_HIT;
+                gCam.impactDur = 0.95f;
+                gCam.timeScale = 0.28f;
+            } else if (anyHit) {
+                gCam.curSit = MZS_DIRECT_HIT;
+                gCam.impactDur = 1.05f;
+                gCam.timeScale = 0.24f;
+            } else {
+                gCam.curSit = MZS_SPLASH_MISS;
+                gCam.impactDur = 0.76f;
+                gCam.timeScale = 0.34f;
+            }
             gCam.impactTimer = gCam.impactDur;
-            gCam.timeScale = (sunkShip || anyMine || anyHit) ? 0.22f : 0.34f;
         }
 
         bool allDead = true;
@@ -1619,6 +1811,16 @@ struct NavalGame {
                 if (playerHits[tr][tc] == 0 || playerHits[tr][tc] == 3) playerHits[tr][tc] = 1;
                 if (!suppressMiss) spawnFx(true, 1, tc + 0.5f, tr + 0.5f, 1.25f, false, 0.16f);
             }
+        }
+        if (gCam.mode == CAM_MISSILE_FOLLOW && count > 0) {
+            gCam.mode = CAM_IMPACT_SLOWMO;
+            gCam.trackMissileIdx = -1;
+            gCam.impactX = gridToWorldX(cols[0] + 0.5f);
+            gCam.impactZ = gridToWorldZ(rows[0] + 0.5f);
+            gCam.curSit = sunkShip ? MZS_KILL_CAM : (anyHit ? MZS_DIRECT_HIT : MZS_SPLASH_MISS);
+            gCam.impactDur = sunkShip ? 1.25f : (anyHit ? 0.92f : 0.65f);
+            gCam.impactTimer = gCam.impactDur;
+            gCam.timeScale = anyHit ? 0.24f : 0.36f;
         }
         if (anyHit) {
             playSynth(fbHit, sizeof(fbHit), sunkShip ? 9000 : 10800, 118);
@@ -1816,14 +2018,16 @@ struct NavalGame {
                     }
                     if (bc >= 0) {
                         enemyCharges[W_SALVO]--; showFleetForEnemySpecial();
-                        int launched = 0;
+                        int launched = 0, firstIdx = -1;
                         for (int k = 0; k < 5; ++k) {
                             int nc = bc + dcs[k], nr = br + drs[k];
                             if (nc >= 0 && nc < gridN && nr >= 0 && nr < gridN && (playerHits[nr][nc] == 0 || playerHits[nr][nc] == 3) && !forbidden[nr][nc]) {
-                                spawnMissile(gridN * (0.18f + launched * 0.16f), -0.58f, nc, nr, true, true);
+                                int mi = spawnMissile(gridN * (0.18f + launched * 0.16f), -0.58f, nc, nr, true, true);
+                                if (firstIdx < 0) firstIdx = mi;
                                 launched++;
                             }
                         }
+                        if (firstIdx >= 0) beginMissileZoomCam(firstIdx);
                         playSynth(fbCannon, sizeof(fbCannon), 9800, 112);
                         setTicker("INCOMING! ENEMY 5-ROCKET CROSS SALVO!");
                         return;
@@ -1953,11 +2157,7 @@ struct NavalGame {
                 playSynth(fbCannon, sizeof(fbCannon), 11800, 115);
                 playRadioCat(RC_SALVO, 2, 120);
                 setTicker("5-ROCKET CROSS SALVO LAUNCHED!");
-                if (gCam.followEnabled && firstIdx >= 0) {
-                    gCam.mode = CAM_MISSILE_FOLLOW;
-                    gCam.trackMissileIdx = firstIdx;
-                    gCam.timeScale = 1.0f;
-                }
+                beginMissileZoomCam(firstIdx);
             }
             return;
         }
@@ -1981,11 +2181,7 @@ struct NavalGame {
         playSynth(fbCannon, sizeof(fbCannon), 11025, 105);
         if (rndInt(100) < 38) playRadioCat(RC_LAUNCH, 1, 108);
         int mi = spawnMissile(gridN * 0.5f, gridN + 0.56f, c, r, false, false);
-        if (gCam.followEnabled && mi >= 0) {
-            gCam.mode = CAM_MISSILE_FOLLOW;
-            gCam.trackMissileIdx = mi;
-            gCam.timeScale = 1.0f;
-        }
+        beginMissileZoomCam(mi);
     }
 
     void triggerSatellite() {
@@ -2003,61 +2199,144 @@ struct NavalGame {
         gCam.panX = clampf(gCam.panX, -maxPan, maxPan);
         gCam.panZ = clampf(gCam.panZ, -maxPan, maxPan);
 
+        if (gCam.cloudWash > 0.0f)  gCam.cloudWash  = fmaxf(0.0f, gCam.cloudWash  - realDt * 2.4f);
+        if (gCam.zoomJitter > 0.0f) gCam.zoomJitter = fmaxf(0.0f, gCam.zoomJitter - realDt * 0.24f);
+
+        const TheaterDef& th = curTheater();
+        WeatherType wx = th.wx[((int)wxPhase) & 3];
+
         float desEx, desEy, desEz, desTx, desTy, desTz;
         float smooth = clampf(realDt * 9.5f, 0.0f, 1.0f);
 
-        if (gCam.mode == CAM_MISSILE_FOLLOW && gCam.trackMissileIdx >= 0 && missiles[gCam.trackMissileIdx].active) {
-            const Missile& m = missiles[gCam.trackMissileIdx];
-            float p = m.prog;
-            float mx = gridToWorldX(lerpf(m.sx, m.tx, p));
-            float mz = gridToWorldZ(lerpf(m.sy, m.ty, p));
-            float my = fastSin(p * 3.14159f) * 2.25f + 0.16f;
-            float tx = gridToWorldX(m.tx);
-            float tz = gridToWorldZ(m.ty);
+        if (gCam.mode == CAM_MISSILE_FOLLOW) {
+            if (gCam.trackMissileIdx < 0 || !missiles[gCam.trackMissileIdx].active) {
+                gCam.cancelCinematic();
+                gCam.computeTacticalPose(desEx, desEy, desEz, desTx, desTy, desTz);
+            } else {
+                const Missile& m = missiles[gCam.trackMissileIdx];
+                float p = m.prog;
+                float mx, my, mz;
+                missilePos3D(m, p, mx, my, mz);
+                float tx = gridToWorldX(m.tx);
+                float tz = gridToWorldZ(m.ty);
 
-            float dirX = tx - gridToWorldX(m.sx);
-            float dirZ = tz - gridToWorldZ(m.sy);
-            float len = sqrtf(dirX * dirX + dirZ * dirZ);
-            if (len < 0.01f) { dirX = 0.0f; dirZ = -1.0f; } else { dirX /= len; dirZ /= len; }
-            float sideX = -dirZ, sideZ = dirX;
+                float dirX = tx - gridToWorldX(m.sx);
+                float dirZ = tz - gridToWorldZ(m.sy);
+                float len = sqrtf(dirX * dirX + dirZ * dirZ);
+                if (len < 0.01f) { dirX = 0.0f; dirZ = -1.0f; } else { dirX /= len; dirZ /= len; }
+                float sideX = -dirZ, sideZ = dirX;
 
-            float backDist = lerpf(2.35f, 1.65f, p);
-            float sideOff  = lerpf(0.85f, 0.55f, p);
-            desEx = mx - dirX * backDist + sideX * sideOff;
-            desEy = my + lerpf(1.35f, 1.10f, p);
-            desEz = mz - dirZ * backDist + sideZ * sideOff;
-            if (desEy < 1.15f) desEy = 1.15f;
+                // Determine active flight situation label dynamically across all 11 flight phases
+                if (p < 0.17f) {
+                    gCam.curSit = MZS_VLS_BOOST;
+                } else if (m.hasBoosterSep && p < 0.29f) {
+                    gCam.curSit = MZS_STAGE_SEP;
+                } else if (gCam.cloudWash > 0.18f) {
+                    gCam.curSit = MZS_CLOUD_PIERCE;
+                } else if (wx == WX_STORM && (lightningFlash > 0.15f || (p > 0.30f && p < 0.45f))) {
+                    gCam.curSit = MZS_STORM_TURB;
+                    if (gCam.zoomJitter < 0.055f) gCam.zoomJitter = 0.055f;
+                } else if (m.hasFlakGraze && p >= 0.56f && p <= 0.78f) {
+                    gCam.curSit = MZS_FLAK_DAMAGE;
+                    if (gCam.zoomJitter < 0.085f) gCam.zoomJitter = 0.085f;
+                } else if (m.hasFlares && p >= 0.58f && p <= 0.80f) {
+                    gCam.curSit = MZS_FLARE_COUNTER;
+                } else if (m.hasSeaSkim && p >= 0.70f) {
+                    gCam.curSit = MZS_SEA_SKIM;
+                } else if (p >= 0.64f) {
+                    gCam.curSit = MZS_TERMINAL_DIVE;
+                } else if (gCam.flirActive) {
+                    gCam.curSit = MZS_THERMAL_FLIR;
+                } else if (m.hasHighGBank && p >= 0.34f && p <= 0.58f) {
+                    gCam.curSit = MZS_HIGH_G_BANK;
+                } else if (m.hasMachCone && p >= 0.28f && p <= 0.58f) {
+                    gCam.curSit = MZS_MACH_CONE;
+                } else {
+                    gCam.curSit = MZS_TERMINAL_DIVE;
+                }
 
-            desTx = lerpf(mx, tx, 0.35f + p * 0.45f);
-            desTy = lerpf(my, 0.15f, p * 0.75f);
-            desTz = lerpf(mz, tz, 0.35f + p * 0.45f);
+                // Live optical telemetry
+                gCam.telemAlt   = fmaxf(4.0f, my * 110.0f);
+                gCam.telemMach  = (p < 0.18f) ? lerpf(0.6f, 1.3f, p / 0.18f)
+                                : (m.hasMachCone ? lerpf(1.4f, 2.4f, p) : lerpf(1.1f, 1.8f, p));
+                gCam.telemZoomX = lerpf(32.0f, 118.0f, p);
 
-            if (p >= 0.78f) gCam.timeScale = lerpf(gCam.timeScale, 0.24f, clampf(realDt * 14.0f, 0.0f, 1.0f));
-            else gCam.timeScale = 1.0f;
+                // Compute desired camera pose based on active ZoomCamAngle
+                if (gCam.zoomAngle == ZCA_SIDE_TRACK) {
+                    float sideDist = lerpf(2.55f, 1.65f, p);
+                    float lead = lerpf(0.25f, 0.55f, p);
+                    desEx = mx + sideX * sideDist * m.bankDir - dirX * 0.45f;
+                    desEy = my + lerpf(0.75f, 0.65f, p);
+                    desEz = mz + sideZ * sideDist * m.bankDir - dirZ * 0.45f;
+                    desTx = mx + dirX * lead;
+                    desTy = lerpf(my, 0.18f, p * 0.55f);
+                    desTz = mz + dirZ * lead;
+                } else if (gCam.zoomAngle == ZCA_NOSE_DIVE) {
+                    float backDist = lerpf(1.90f, 1.25f, p);
+                    desEx = mx - dirX * backDist + sideX * 0.35f;
+                    desEy = my + lerpf(2.15f, 1.65f, p);
+                    desEz = mz - dirZ * backDist + sideZ * 0.35f;
+                    desTx = lerpf(mx, tx, 0.50f + p * 0.42f);
+                    desTy = lerpf(my * 0.65f, 0.12f, p);
+                    desTz = lerpf(mz, tz, 0.50f + p * 0.42f);
+                } else if (gCam.zoomAngle == ZCA_FLIR_LOCK) {
+                    float backDist = lerpf(2.05f, 1.35f, p);
+                    desEx = mx - dirX * backDist - sideX * 0.72f;
+                    desEy = my + lerpf(1.10f, 0.88f, p);
+                    desEz = mz - dirZ * backDist - sideZ * 0.72f;
+                    desTx = lerpf(mx, tx, 0.32f + p * 0.52f);
+                    desTy = lerpf(my, 0.14f, p * 0.72f);
+                    desTz = lerpf(mz, tz, 0.32f + p * 0.52f);
+                } else { // ZCA_CHASE
+                    float backDist = lerpf(2.35f, 1.55f, p);
+                    float sideOff  = lerpf(0.82f, 0.48f, p) * m.bankDir;
+                    desEx = mx - dirX * backDist + sideX * sideOff;
+                    desEy = my + lerpf(1.30f, 0.96f, p);
+                    desEz = mz - dirZ * backDist + sideZ * sideOff;
+                    desTx = lerpf(mx, tx, 0.35f + p * 0.48f);
+                    desTy = lerpf(my, 0.15f, p * 0.75f);
+                    desTz = lerpf(mz, tz, 0.35f + p * 0.48f);
+                }
 
-            gCam.letterbox = lerpf(gCam.letterbox, 1.0f, clampf(realDt * 8.0f, 0.0f, 1.0f));
-            smooth = clampf(realDt * 12.0f, 0.0f, 1.0f);
+                if (m.hasSeaSkim && p >= 0.70f) {
+                    desEy = fmaxf(0.68f, my + 0.52f);
+                } else if (desEy < 0.95f) {
+                    desEy = 0.95f;
+                }
+
+                // Bullet-time approach ramp right before impact
+                if (p >= 0.80f) gCam.timeScale = lerpf(gCam.timeScale, 0.24f, clampf(realDt * 14.0f, 0.0f, 1.0f));
+                else gCam.timeScale = 1.0f;
+
+                gCam.letterbox = lerpf(gCam.letterbox, 1.0f, clampf(realDt * 9.0f, 0.0f, 1.0f));
+                smooth = clampf(realDt * 12.5f, 0.0f, 1.0f);
+            }
         } else if (gCam.mode == CAM_IMPACT_SLOWMO) {
             float el = gCam.impactDur - gCam.impactTimer;
-            float ang = 0.35f + el * 0.55f;
-            float dist = 2.45f + el * 0.45f;
-            desEx = gCam.impactX + fastSin(ang) * dist * 0.55f;
-            desEy = 1.85f + el * 0.25f;
+            float ang = 0.35f + el * 0.65f;
+            float dist = (gCam.curSit == MZS_KILL_CAM ? 2.15f : 2.45f) + el * 0.42f;
+            desEx = gCam.impactX + fastSin(ang) * dist * 0.60f;
+            desEy = (gCam.curSit == MZS_KILL_CAM ? 1.58f : 1.85f) + el * 0.22f;
             desEz = gCam.impactZ + fastCos(ang) * dist;
             desTx = gCam.impactX;
             desTy = 0.25f;
             desTz = gCam.impactZ;
+            gCam.telemZoomX = 120.0f;
+            gCam.telemAlt   = 0.0f;
             gCam.letterbox = lerpf(gCam.letterbox, 1.0f, clampf(realDt * 10.0f, 0.0f, 1.0f));
             gCam.impactTimer -= realDt;
             if (gCam.impactTimer <= 0.0f) {
                 gCam.mode = CAM_RETURN;
                 gCam.returnTimer = 0.36f;
+                gCam.flirActive = false;
                 gCam.timeScale = 1.0f;
             }
             smooth = clampf(realDt * 10.0f, 0.0f, 1.0f);
         } else if (gCam.mode == CAM_RETURN) {
             gCam.computeTacticalPose(desEx, desEy, desEz, desTx, desTy, desTz);
             gCam.timeScale = 1.0f;
+            gCam.flirActive = false;
+            gCam.curSit = MZS_NONE;
             gCam.letterbox = lerpf(gCam.letterbox, 0.0f, clampf(realDt * 10.0f, 0.0f, 1.0f));
             gCam.returnTimer -= realDt;
             if (gCam.returnTimer <= 0.0f) {
@@ -2068,6 +2347,8 @@ struct NavalGame {
         } else {
             gCam.computeTacticalPose(desEx, desEy, desEz, desTx, desTy, desTz);
             gCam.timeScale = 1.0f;
+            gCam.flirActive = false;
+            gCam.curSit = MZS_NONE;
             gCam.letterbox = lerpf(gCam.letterbox, 0.0f, clampf(realDt * 10.0f, 0.0f, 1.0f));
             smooth = clampf(realDt * 14.0f, 0.0f, 1.0f);
         }
@@ -2185,19 +2466,58 @@ struct NavalGame {
         int eCols[MAX_MISSILES], eRows[MAX_MISSILES], eCnt = 0;
         for (int i = 0; i < MAX_MISSILES; ++i) {
             if (!missiles[i].active) continue;
-            missiles[i].prog += dt / missiles[i].dur;
-            missiles[i].smokeAcc += dt;
-            if (missiles[i].smokeAcc >= 0.045f && missiles[i].prog < 0.94f) {
-                missiles[i].smokeAcc = 0.0f;
-                float mgx = lerpf(missiles[i].sx, missiles[i].tx, missiles[i].prog);
-                float mgy = lerpf(missiles[i].sy, missiles[i].ty, missiles[i].prog);
-                float my  = fastSin(missiles[i].prog * 3.14159f) * 2.25f + 0.14f;
-                spawnFx(missiles[i].enemy, 5, mgx, mgy, 0.85f, missiles[i].enemy, my);
+            Missile& m = missiles[i];
+            m.prog += dt / m.dur;
+            m.smokeAcc += dt;
+
+            float mx, my, mz;
+            missilePos3D(m, clampf(m.prog, 0.0f, 1.0f), mx, my, mz);
+            float mgx = (mx + BOARD_HALF) / cellWorld();
+            float mgy = (mz + BOARD_HALF) / cellWorld();
+
+            // Trigger in-flight Missile Zoom Situations VFX!
+            if (m.hasBoosterSep && !m.didBoosterSep && m.prog >= 0.17f) {
+                m.didBoosterSep = true;
+                spawnFx(m.enemy, 6, mgx, mgy, 1.15f, m.enemy, my - 0.05f);
+                if (gCam.mode == CAM_MISSILE_FOLLOW && gCam.trackMissileIdx == i) {
+                    playSynth(fbCannon, sizeof(fbCannon) / 2, 13800, 62);
+                }
             }
-            if (missiles[i].prog >= 1.0f) {
-                missiles[i].active = false;
-                if (missiles[i].enemy) { eCols[eCnt] = missiles[i].tc; eRows[eCnt] = missiles[i].tr; eCnt++; }
-                else { pCols[pCnt] = missiles[i].tc; pRows[pCnt] = missiles[i].tr; pCnt++; if (missiles[i].salvo) pSalvo = true; }
+            if (m.hasCloudPierce && !m.didCloudFlash && m.prog >= 0.36f) {
+                m.didCloudFlash = true;
+                spawnFx(m.enemy, 11, mgx, mgy, 1.65f, false, my + 0.12f);
+                if (gCam.mode == CAM_MISSILE_FOLLOW && gCam.trackMissileIdx == i) {
+                    gCam.cloudWash = 0.95f;
+                }
+            }
+            if (m.hasFlares && !m.didFlares && m.prog >= 0.58f) {
+                m.didFlares = true;
+                spawnFx(m.enemy, 7, m.tx, m.ty, 1.35f, m.enemy, 0.42f);
+                if (gCam.mode == CAM_MISSILE_FOLLOW && gCam.trackMissileIdx == i) {
+                    playSynth(fbCrate, sizeof(fbCrate), 14500, 74);
+                }
+            }
+            if (m.hasSeaSkim && m.prog >= 0.70f && !m.didSkimFx) {
+                m.didSkimFx = true;
+                spawnFx(m.enemy, 10, mgx, mgy, 1.35f, false, 0.045f);
+            }
+
+            if (m.smokeAcc >= 0.042f && m.prog < 0.95f) {
+                m.smokeAcc = 0.0f;
+                if (m.hasFlakGraze && m.prog >= 0.56f && m.prog <= 0.80f) {
+                    spawnFx(m.enemy, 9, mgx, mgy, 1.05f, m.enemy, my);
+                    spawnFx(m.enemy, 8, mgx, mgy, 0.92f, m.enemy, my);
+                } else {
+                    spawnFx(m.enemy, 5, mgx, mgy, (m.prog < 0.18f) ? 1.10f : 0.85f, m.enemy, my);
+                }
+                if (m.hasSeaSkim && m.prog >= 0.72f) {
+                    spawnFx(m.enemy, 10, mgx, mgy, 1.20f, false, 0.045f);
+                }
+            }
+            if (m.prog >= 1.0f) {
+                m.active = false;
+                if (m.enemy) { eCols[eCnt] = m.tc; eRows[eCnt] = m.tr; eCnt++; }
+                else { pCols[pCnt] = m.tc; pRows[pCnt] = m.tr; pCnt++; if (m.salvo) pSalvo = true; }
             }
         }
         if (pCnt > 0) {
@@ -2306,6 +2626,12 @@ struct NavalGame {
             else if (fx[i].kind == 3) spd = 2.0f;
             else if (fx[i].kind == 4) spd = 1.65f;
             else if (fx[i].kind == 5) { spd = 1.75f; fx[i].yH += dt * 0.25f; }
+            else if (fx[i].kind == 6) { spd = 1.35f; fx[i].yH = fmaxf(0.05f, fx[i].yH - dt * 1.45f); } // Booster sep tumble down
+            else if (fx[i].kind == 7) { spd = 1.15f; fx[i].yH += dt * 0.35f; }                          // Decoy flares drift up
+            else if (fx[i].kind == 8) { spd = 2.65f; }                                                  // AA flak sparks
+            else if (fx[i].kind == 9) { spd = 1.45f; fx[i].yH += dt * 0.32f; }                          // Damaged dark smoke
+            else if (fx[i].kind == 10){ spd = 1.90f; }                                                  // Sea-skim water wake
+            else if (fx[i].kind == 11){ spd = 1.60f; }                                                  // Cloud pierce mist bank
             fx[i].prog += dt * spd;
             if (fx[i].prog >= 1.0f) fx[i].active = false;
         }
@@ -2549,7 +2875,11 @@ static void render3DBottomScreen() {
     int n = G.gridN;
     float cs = G.cellWorld();
 
-    if (wx == WX_NIGHT)       glClearColor(1, 3, 7, 31);
+    bool inZoom = (gCam.mode == CAM_MISSILE_FOLLOW || gCam.mode == CAM_IMPACT_SLOWMO);
+    bool flir = inZoom && gCam.flirActive;
+
+    if (flir)                 glClearColor(1, 2, 4, 31);
+    else if (wx == WX_NIGHT)  glClearColor(1, 3, 7, 31);
     else if (wx == WX_SUNSET) glClearColor(6, 4, 6, 31);
     else if (wx == WX_STORM)  glClearColor(2, 5, 8, 31);
     else                      glClearColor(1, 6, 12, 31);
@@ -2558,18 +2888,21 @@ static void render3DBottomScreen() {
 
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    gluPerspective(46.0f, 256.0f / 192.0f, 0.25f, 45.0f);
+    float fovDeg = (inZoom && gCam.zoomAngle == ZCA_SIDE_TRACK) ? 36.0f : 46.0f;
+    gluPerspective(fovDeg, 256.0f / 192.0f, 0.25f, 45.0f);
 
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
-    float shX = (G.shakeMag > 0.005f) ? (fastSin(G.timeSec * 62.0f) * G.shakeMag) : 0.0f;
-    float shY = (G.shakeMag > 0.005f) ? (fastCos(G.timeSec * 53.0f) * G.shakeMag * 0.7f) : 0.0f;
+    float totShake = G.shakeMag + (inZoom ? gCam.zoomJitter : 0.0f);
+    float shX = (totShake > 0.004f) ? (fastSin(G.timeSec * 68.0f) * totShake) : 0.0f;
+    float shY = (totShake > 0.004f) ? (fastCos(G.timeSec * 57.0f) * totShake * 0.72f) : 0.0f;
     gluLookAt(gCam.eyeX + shX, gCam.eyeY + shY, gCam.eyeZ,
               gCam.tgtX,       gCam.tgtY,       gCam.tgtZ,
               0.0f, 1.0f, 0.0f);
 
     u8 ambR = 255, ambG = 255, ambB = 255;
-    if (wx == WX_NIGHT)       { ambR = 138; ambG = 162; ambB = 215; }
+    if (flir)                 { ambR = 38;  ambG = 62;  ambB = 82;  }
+    else if (wx == WX_NIGHT)  { ambR = 138; ambG = 162; ambB = 215; }
     else if (wx == WX_SUNSET) { ambR = 255; ambG = 198; ambB = 165; }
     else if (wx == WX_MIST)   { ambR = 215; ambG = 228; ambB = 238; }
     else if (wx == WX_STORM)  { ambR = 175; ambG = 195; ambB = 215; }
@@ -2755,39 +3088,91 @@ static void render3DBottomScreen() {
         }
     }
 
-    // LAYER 6: 3D Projectiles & HD VFX
+    // LAYER 6: 3D Projectiles & ALL Missile Zoom Situation Frames
+    static const GfxId CRUISE4[4] = {GFX_PROJ_CRUISE_MISSILE_0, GFX_PROJ_CRUISE_MISSILE_1, GFX_PROJ_CRUISE_MISSILE_2, GFX_PROJ_CRUISE_MISSILE_3};
+    static const GfxId DIVE4[4]   = {GFX_PROJ_CRUISE_MISSILE_DIVE_0, GFX_PROJ_CRUISE_MISSILE_DIVE_1, GFX_PROJ_CRUISE_MISSILE_DIVE_2, GFX_PROJ_CRUISE_MISSILE_DIVE_3};
+    static const GfxId FLAME4[4]  = {GFX_VFX_MISSILE_FLAME_0, GFX_VFX_MISSILE_FLAME_1, GFX_VFX_MISSILE_FLAME_2, GFX_VFX_MISSILE_FLAME_3};
+    static const GfxId MACH4[4]   = {GFX_VFX_MISSILE_MACH_CONE_0, GFX_VFX_MISSILE_MACH_CONE_1, GFX_VFX_MISSILE_MACH_CONE_2, GFX_VFX_MISSILE_MACH_CONE_3};
+    static const GfxId HEAT4[4]   = {GFX_VFX_MISSILE_HEAT_GLOW_0, GFX_VFX_MISSILE_HEAT_GLOW_1, GFX_VFX_MISSILE_HEAT_GLOW_2, GFX_VFX_MISSILE_HEAT_GLOW_3};
+
     for (int i = 0; i < MAX_MISSILES; ++i) {
         if (!G.missiles[i].active || G.missiles[i].enemy != isPlayerBoard) continue;
         const Missile& m = G.missiles[i];
         float p = m.prog;
-        float mx = G.gridToWorldX(lerpf(m.sx, m.tx, p));
-        float mz = G.gridToWorldZ(lerpf(m.sy, m.ty, p));
-        float my = fastSin(p * 3.14159f) * 2.25f + 0.16f;
-        drawColorFlatQuad3D(mx, 0.025f, mz, 0.28f, 0.28f, 12, 6, 6, 14, 24);
+        float mx, my, mz;
+        G.missilePos3D(m, p, mx, my, mz);
+        float p2 = clampf(p + 0.02f, 0.0f, 1.0f);
+        float nx2, ny2, nz2;
+        G.missilePos3D(m, p2, nx2, ny2, nz2);
 
-        float vx = G.gridToWorldX(m.tx) - G.gridToWorldX(m.sx);
-        float vz = G.gridToWorldZ(m.ty) - G.gridToWorldZ(m.sy);
-        float vy = fastCos(p * 3.14159f) * 2.25f * 3.14159f;
+        drawColorFlatQuad3D(mx, 0.025f, mz, 0.30f, 0.30f, 12, 6, 6, 14, 24);
+
+        float vx = nx2 - mx, vy = ny2 - my, vz = nz2 - mz;
         float horizLen = sqrtf(vx * vx + vz * vz);
-        if (horizLen < 0.01f) horizLen = 0.01f;
+        if (horizLen < 0.001f) {
+            vx = G.gridToWorldX(m.tx) - G.gridToWorldX(m.sx);
+            vz = G.gridToWorldZ(m.ty) - G.gridToWorldZ(m.sy);
+            horizLen = fmaxf(0.01f, sqrtf(vx * vx + vz * vz));
+        }
         float yawDeg = -atan2f(vz, vx) * 57.29578f;
         float pitchRoll = atan2f(vy, horizLen) * 57.29578f;
-
-        bool diving = (p > 0.56f);
-        int anim = (((int)(G.timeSec * 18.0f)) + i) & 1;
-        GfxId mid = m.enemy
-            ? (diving ? GFX_ENEMY_CRUISE_MISSILE_DIVE_0 : GFX_ENEMY_CRUISE_MISSILE_0)
-            : (m.salvo ? (diving ? GFX_PROJ_SALVO_ROCKET_DIVE_0 : GFX_PROJ_SALVO_ROCKET_0)
-                       : (diving ? (anim ? GFX_PROJ_CRUISE_MISSILE_DIVE_2 : GFX_PROJ_CRUISE_MISSILE_DIVE_0)
-                                 : (anim ? GFX_PROJ_CRUISE_MISSILE_1 : GFX_PROJ_CRUISE_MISSILE_0)));
-        GfxId flm = anim ? GFX_VFX_MISSILE_FLAME_2 : GFX_VFX_MISSILE_FLAME_0;
-
-        float mScale = (gCam.mode == CAM_MISSILE_FOLLOW) ? 1.25f : 0.95f;
         float nx = vx / horizLen, nz = vz / horizLen;
-        float back = 0.44f * mScale;
-        drawTiltedQuad3D(flm, mx - nx * back, my - (vy / (horizLen + 2.5f)) * 0.22f, mz - nz * back,
-                         0.62f * mScale, 0.34f * mScale, -22.0f, yawDeg, pitchRoll, 28, 11, 255, 235, 190);
-        drawTiltedQuad3D(mid, mx, my, mz, 0.85f * mScale, 0.44f * mScale, -22.0f, yawDeg, pitchRoll, 30, 12, 255, 255, 255);
+
+        int anim4 = (((int)(G.timeSec * 22.0f)) + i) & 3;
+        bool anim2 = (anim4 & 1) != 0;
+        bool isBoost   = (p < 0.18f);
+        bool isDamaged = (m.hasFlakGraze && p >= 0.56f && p <= 0.82f);
+        bool isBank    = (m.hasHighGBank && p >= 0.28f && p <= 0.62f && !isDamaged);
+        bool isDiving  = (p > 0.60f && !m.hasSeaSkim);
+
+        GfxId mid = CRUISE4[anim4];
+        if (m.enemy) {
+            if (m.salvo) mid = isDiving ? GFX_ENEMY_SALVO_ROCKET_DIVE_0 : GFX_ENEMY_SALVO_ROCKET_0;
+            else if (isBoost) mid = GFX_ENEMY_CRUISE_MISSILE_BOOST_0;
+            else if (isDiving) mid = (p > 0.78f) ? GFX_ENEMY_CRUISE_MISSILE_DIVE_2 : GFX_ENEMY_CRUISE_MISSILE_DIVE_0;
+            else mid = GFX_ENEMY_CRUISE_MISSILE_0;
+        } else if (m.salvo) {
+            if (isBoost) mid = GFX_PROJ_SALVO_ROCKET_BOOST_0;
+            else if (isDiving) mid = GFX_PROJ_SALVO_ROCKET_DIVE_0;
+            else mid = GFX_PROJ_SALVO_ROCKET_0;
+        } else {
+            if (isBoost) mid = anim2 ? GFX_PROJ_CRUISE_MISSILE_BOOST_2 : GFX_PROJ_CRUISE_MISSILE_BOOST_0;
+            else if (isDamaged) mid = anim2 ? GFX_PROJ_CRUISE_MISSILE_DAMAGED_2 : GFX_PROJ_CRUISE_MISSILE_DAMAGED_0;
+            else if (isDiving) {
+                int df = (int)(clampf((p - 0.60f) / 0.36f, 0.0f, 0.99f) * 4.0f);
+                mid = DIVE4[df & 3];
+            } else if (isBank) {
+                mid = anim2 ? GFX_PROJ_CRUISE_MISSILE_BANK_2 : GFX_PROJ_CRUISE_MISSILE_BANK_0;
+            } else {
+                mid = CRUISE4[anim4];
+            }
+        }
+
+        GfxId flm = isBoost ? GFX_VFX_THRUSTER_PLUME : FLAME4[anim4];
+        float mScale = (gCam.mode == CAM_MISSILE_FOLLOW) ? 1.32f : 0.98f;
+        float back = (isBoost ? 0.54f : 0.44f) * mScale;
+        float wobRoll = isDamaged ? (fastSin(G.timeSec * 45.0f) * 11.0f) : 0.0f;
+
+        // Thermal FLIR makes hot missile & plume glow white-gold!
+        u8 mr = flir ? 255 : 255, mg = flir ? 245 : 255, mb = flir ? 215 : 255;
+        u8 fr = 255, fg = flir ? 255 : (isBoost ? 245 : 230), fb = flir ? 235 : 185;
+
+        drawTiltedQuad3D(flm, mx - nx * back, my - (vy / (horizLen + 0.05f)) * 0.14f, mz - nz * back,
+                         (isBoost ? 0.80f : 0.64f) * mScale, (isBoost ? 0.42f : 0.34f) * mScale,
+                         -22.0f, yawDeg, pitchRoll + wobRoll, 29, 11, fr, fg, fb);
+        drawTiltedQuad3D(mid, mx, my, mz, 0.88f * mScale, 0.46f * mScale, -22.0f, yawDeg, pitchRoll + wobRoll, 30, 12, mr, mg, mb);
+
+        // Supersonic Prandtl-Glauert Mach Vapor Cone around fuselage
+        if (m.hasMachCone && p >= 0.28f && p <= 0.60f) {
+            drawTiltedQuad3D(MACH4[anim4], mx + nx * 0.06f, my, mz + nz * 0.06f,
+                             0.95f * mScale, 0.82f * mScale, -22.0f, yawDeg, pitchRoll, 22, 13,
+                             flir ? 190 : 235, flir ? 235 : 248, 255);
+        }
+        // Aerodynamic Nose Bow-Shock Heat Plasma during terminal nose-dive
+        if (isDiving && p >= 0.68f) {
+            drawTiltedQuad3D(HEAT4[anim4], mx + nx * 0.24f, my + (vy / (horizLen + 0.05f)) * 0.08f, mz + nz * 0.24f,
+                             0.78f * mScale, 0.56f * mScale, -22.0f, yawDeg, pitchRoll, 26, 13, 255, 225, 165);
+        }
     }
 
     for (int i = 0; i < MAX_TORPS; ++i) {
@@ -2845,9 +3230,37 @@ static void render3DBottomScreen() {
             drawFlatQuad3D(GFX_VFX_SHOCKWAVE_RING, fxX, 0.055f, fxZ, sz, sz, p * 1.4f, (int)((1.0f - p) * 26.0f), 11,
                            255, G.fx[i].enemyTint ? 110 : 225, G.fx[i].enemyTint ? 110 : 165);
         } else if (G.fx[i].kind == 5) {
-            float sz = (0.28f + p * 0.42f) * G.fx[i].scale;
-            drawTiltedQuad3D((i & 1) ? GFX_VFX_MISSILE_SMOKE_1 : GFX_VFX_MISSILE_SMOKE_0,
-                             fxX, G.fx[i].yH, fxZ, sz, sz, -35.0f, 0.0f, 0.0f, (int)((1.0f - p) * 20.0f), 10, 225, 232, 240);
+            static const GfxId SMK4[4] = {GFX_VFX_MISSILE_SMOKE_0, GFX_VFX_MISSILE_SMOKE_1, GFX_VFX_MISSILE_SMOKE_2, GFX_VFX_MISSILE_SMOKE_3};
+            float sz = (0.28f + p * 0.44f) * G.fx[i].scale;
+            drawTiltedQuad3D(SMK4[(i + (int)(p * 3.9f)) & 3],
+                             fxX, G.fx[i].yH, fxZ, sz, sz, -35.0f, 0.0f, 0.0f, (int)((1.0f - p) * 20.0f), 10,
+                             flir ? 195 : 225, flir ? 215 : 232, flir ? 235 : 240);
+        } else if (G.fx[i].kind == 6) {
+            static const GfxId BSEP4[4] = {GFX_VFX_MISSILE_BOOSTER_SEP_0, GFX_VFX_MISSILE_BOOSTER_SEP_1, GFX_VFX_MISSILE_BOOSTER_SEP_2, GFX_VFX_MISSILE_BOOSTER_SEP_3};
+            int fIdx = (int)(p * 3.99f) & 3;
+            float sz = 0.68f * G.fx[i].scale;
+            drawTiltedQuad3D(BSEP4[fIdx], fxX, G.fx[i].yH, fxZ, sz, sz, -30.0f, 0.0f, p * 165.0f, a, 12, 255, 240, 220);
+        } else if (G.fx[i].kind == 7) {
+            static const GfxId FLR4[4] = {GFX_VFX_MISSILE_FLARE_0, GFX_VFX_MISSILE_FLARE_1, GFX_VFX_MISSILE_FLARE_2, GFX_VFX_MISSILE_FLARE_3};
+            int fIdx = (int)(p * 3.99f) & 3;
+            float sz = (0.85f + p * 0.65f) * G.fx[i].scale;
+            drawTiltedQuad3D(FLR4[fIdx], fxX, G.fx[i].yH, fxZ, sz, sz, -32.0f, 0.0f, 0.0f, a, 13, 255, 245, 210);
+        } else if (G.fx[i].kind == 8) {
+            float sz = (0.45f + p * 0.45f) * G.fx[i].scale;
+            drawTiltedQuad3D(GFX_VFX_EMBER_SPARK, fxX, G.fx[i].yH, fxZ, sz, sz, -30.0f, 0.0f, p * 90.0f, (int)((1.0f - p) * 30.0f), 13, 255, 235, 160);
+        } else if (G.fx[i].kind == 9) {
+            static const GfxId DSMK4[4] = {GFX_VFX_MISSILE_DMG_SMOKE_0, GFX_VFX_MISSILE_DMG_SMOKE_1, GFX_VFX_MISSILE_DMG_SMOKE_2, GFX_VFX_MISSILE_DMG_SMOKE_3};
+            int fIdx = (i + (int)(p * 3.99f)) & 3;
+            float sz = (0.36f + p * 0.56f) * G.fx[i].scale;
+            drawTiltedQuad3D(DSMK4[fIdx], fxX, G.fx[i].yH, fxZ, sz, sz, -35.0f, 0.0f, 0.0f, (int)((1.0f - p) * 25.0f), 11, 255, 225, 200);
+        } else if (G.fx[i].kind == 10) {
+            static const GfxId SKIM4[4] = {GFX_VFX_MISSILE_WATER_SKIM_0, GFX_VFX_MISSILE_WATER_SKIM_1, GFX_VFX_MISSILE_WATER_SKIM_2, GFX_VFX_MISSILE_WATER_SKIM_3};
+            int fIdx = (int)(p * 3.99f) & 3;
+            float sz = (0.72f + p * 0.48f) * G.fx[i].scale;
+            drawFlatQuad3D(SKIM4[fIdx], fxX, 0.045f, fxZ, sz * 1.35f, sz, 0.0f, (int)((1.0f - p) * 26.0f), 9, 225, 248, 255);
+        } else if (G.fx[i].kind == 11) {
+            float sz = (1.45f + p * 0.90f) * G.fx[i].scale;
+            drawTiltedQuad3D(GFX_VFX_MIST_BANK, fxX, G.fx[i].yH, fxZ, sz * 1.4f, sz * 0.85f, -28.0f, 0.0f, 0.0f, (int)((1.0f - p) * 22.0f), 15, 235, 245, 255);
         }
     }
 
@@ -2880,6 +3293,12 @@ static void render3DBottomScreen() {
             float sx = -BOARD_HALF + G.drops[i].x * BOARD_SPAN;
             float sz = -BOARD_HALF + G.drops[i].y * BOARD_SPAN;
             drawFlatQuad3D(GFX_VFX_SNOWFLAKE_0, sx, 1.55f, sz, 0.22f, 0.22f, G.timeSec + i, 22, 16, 235, 245, 255);
+        }
+    } else if (wx == WX_STORM) {
+        for (int i = 0; i < 16; ++i) {
+            float rx = -BOARD_HALF + G.drops[i].x * BOARD_SPAN;
+            float rz = -BOARD_HALF + G.drops[i].y * BOARD_SPAN;
+            drawTiltedQuad3D(GFX_VFX_RAIN_STREAK, rx, 1.35f, rz, 0.16f, 0.65f, -20.0f, 0.0f, 14.0f, 16, 16, 190, 225, 255);
         }
     }
     if (G.lightningFlash > 0.05f) {
@@ -2915,15 +3334,60 @@ static void render3DBottomScreen() {
     glLoadIdentity();
 
     if (gCam.letterbox > 0.02f) {
-        float barH = 17.0f * gCam.letterbox;
-        hudRect(0.0f, 0.0f, 256.0f, barH, 4, 8, 14, 31, 23, 2.80f);
-        hudRect(0.0f, 168.0f - barH, 256.0f, barH, 4, 8, 14, 31, 23, 2.80f);
-        if (gCam.mode == CAM_IMPACT_SLOWMO || gCam.timeScale < 0.5f) {
-            hudText(6.0f, 5.0f, "BULLET-TIME SLOW-MO!", 255, 210, 75, 1.0f, 2.95f);
-        } else {
-            hudText(6.0f, 5.0f, "MISSILE FOLLOW-CAM", 110, 235, 255, 1.0f, 2.95f);
+        // Cloud Occlusion atmospheric wash across camera lens
+        if (gCam.cloudWash > 0.04f) {
+            int cwA = (int)(gCam.cloudWash * 18.0f);
+            if (cwA > 0) hudRect(0.0f, 17.0f, 256.0f, 134.0f, 230, 242, 255, cwA, 22, 2.74f);
         }
-        hudText(186.0f, 5.0f, "B:SKIP", 210, 225, 240, 1.0f, 2.95f);
+
+        float barH = 17.0f * gCam.letterbox;
+        hudRect(0.0f, 0.0f, 256.0f, barH, 4, 9, 16, 31, 23, 2.80f);
+        hudRect(0.0f, 168.0f - barH, 256.0f, barH, 4, 9, 16, 31, 23, 2.80f);
+
+        // Optical EO/IR Targeting Brackets & Reticle inside Zoom Viewport
+        bool hotAlert = (gCam.curSit == MZS_FLAK_DAMAGE || gCam.curSit == MZS_KILL_CAM ||
+                         gCam.curSit == MZS_DIRECT_HIT  || gCam.curSit == MZS_MINE_CHAIN);
+        u8 retR = hotAlert ? 255 : (flir ? 120 : 95);
+        u8 retG = hotAlert ? 175 : (flir ? 255 : 230);
+        u8 retB = hotAlert ? 60  : (flir ? 145 : 255);
+        if (gCam.letterbox > 0.55f) {
+            // Corner brackets around center tracking box (98..158, 58..110)
+            hudRect(96.0f,  56.0f, 10.0f, 1.0f, retR, retG, retB, 22, 21, 2.76f);
+            hudRect(96.0f,  56.0f, 1.0f, 10.0f, retR, retG, retB, 22, 21, 2.76f);
+            hudRect(150.0f, 56.0f, 10.0f, 1.0f, retR, retG, retB, 22, 21, 2.76f);
+            hudRect(159.0f, 56.0f, 1.0f, 10.0f, retR, retG, retB, 22, 21, 2.76f);
+            hudRect(96.0f,  111.0f, 10.0f, 1.0f, retR, retG, retB, 22, 21, 2.76f);
+            hudRect(96.0f,  102.0f, 1.0f, 10.0f, retR, retG, retB, 22, 21, 2.76f);
+            hudRect(150.0f, 111.0f, 10.0f, 1.0f, retR, retG, retB, 22, 21, 2.76f);
+            hudRect(159.0f, 102.0f, 1.0f, 10.0f, retR, retG, retB, 22, 21, 2.76f);
+            // Center fine tick marks
+            hudRect(123.0f, 83.0f, 4.0f, 1.0f, retR, retG, retB, 20, 21, 2.76f);
+            hudRect(129.0f, 83.0f, 4.0f, 1.0f, retR, retG, retB, 20, 21, 2.76f);
+            hudRect(128.0f, 78.0f, 1.0f, 4.0f, retR, retG, retB, 20, 21, 2.76f);
+            hudRect(128.0f, 85.0f, 1.0f, 4.0f, retR, retG, retB, 20, 21, 2.76f);
+        }
+
+        // Top Bar: Current Situation Title + Tappable CAM Angle Button
+        const char* sitTitle = MZS_LABEL[(int)gCam.curSit < 17 ? (int)gCam.curSit : 0];
+        if (gCam.mode == CAM_IMPACT_SLOWMO || gCam.timeScale < 0.5f) {
+            hudText(5.0f, 6.0f, sitTitle, 255, 212, 78, 1.0f, 2.95f);
+        } else {
+            hudText(5.0f, 6.0f, sitTitle, retR, retG, retB, 1.0f, 2.95f);
+        }
+        hudRect(198.0f, 2.0f, 55.0f, 13.0f, 16, 42, 66, 31, 24, 2.86f);
+        hudBorder(198.0f, 2.0f, 55.0f, 13.0f, retR, retG, retB, 2.90f);
+        char camBtn[16];
+        std::snprintf(camBtn, sizeof(camBtn), "CAM:%s", ZCA_LABEL[(int)gCam.zoomAngle & 3]);
+        hudText(202.0f, 6.0f, camBtn, 235, 248, 255, 1.0f, 2.95f);
+
+        // Bottom Bar: Live Optical Telemetry + Controls Hint
+        char telem[64];
+        int zInt = (int)(gCam.telemZoomX + 0.5f);
+        int m10  = (int)(gCam.telemMach * 10.0f + 0.5f);
+        int aInt = (int)(gCam.telemAlt + 0.5f);
+        std::snprintf(telem, sizeof(telem), "ZOOM:%dX M%d.%d ALT:%dM  L/R:CAM B:SKIP",
+                      zInt, m10 / 10, m10 % 10, aInt);
+        hudText(5.0f, 156.0f, telem, 190, 230, 248, 1.0f, 2.95f);
     } else {
         hudRect(3.0f, 3.0f, 54.0f, 13.0f, 8, 20, 34, 24, 20, 2.40f);
         hudBorder(3.0f, 3.0f, 54.0f, 13.0f, 48, 110, 155, 2.45f);
@@ -3321,6 +3785,9 @@ int main() {
         if (gCam.mode == CAM_TACTICAL && !(kh & KEY_SELECT) && !(kh & KEY_START)) {
             if (kh & KEY_R) gCam.adjustZoom(0.038f);
             if (kh & KEY_L) gCam.adjustZoom(-0.038f);
+        } else if ((gCam.mode == CAM_MISSILE_FOLLOW || gCam.mode == CAM_IMPACT_SLOWMO) && !(kh & KEY_SELECT) && !(kh & KEY_START)) {
+            if (kd & KEY_R) { gCam.cycleZoomAngle(1);  playSynth(fbCrate, sizeof(fbCrate), 13500, 50); }
+            if (kd & KEY_L) { gCam.cycleZoomAngle(-1); playSynth(fbCrate, sizeof(fbCrate), 12000, 50); }
         }
 
         if (kh & KEY_TOUCH) {
@@ -3336,7 +3803,12 @@ int main() {
                         if (G.statusLockFrames <= 0) G.initStage(G.status == 1 ? G.stage + 1 : G.stage);
                         touchConsumedByHud = true;
                     } else if (gCam.mode == CAM_MISSILE_FOLLOW || gCam.mode == CAM_IMPACT_SLOWMO) {
-                        gCam.cancelCinematic();
+                        if (touch.px >= 196 && touch.py <= 22) {
+                            gCam.cycleZoomAngle(1);
+                            playSynth(fbCrate, sizeof(fbCrate), 13500, 50);
+                        } else {
+                            gCam.cancelCinematic();
+                        }
                         touchConsumedByHud = true;
                     } else {
                         touchConsumedByHud = handleHudTouch(touch.px, touch.py);
