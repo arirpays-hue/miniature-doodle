@@ -168,12 +168,20 @@ def spec_for_3d_tex(stem):
         return 32, 32, 2, True, 0.65
     if stem.startswith("env_ice_drift_"):
         return 64, 32, 2, True, 1.0
+    # New-biome HD painterly landmarks & floating structures: full 255-color GL_RGB256!
+    if stem in (
+        "env_bermuda_wreck_island", "env_cyber_seastead", "env_crystal_spire_island",
+        "env_venice_palazzo_island", "env_salt_mesa_island",
+        "obj_bermuda_obelisk", "obj_cyber_beacon_tower", "obj_crystal_arch",
+        "obj_venice_fortress", "obj_salt_pillars",
+        "obj_sargasso_raft", "obj_cyber_drone_buoy", "obj_crystal_shard_float",
+        "obj_venice_piling", "obj_salt_crust_floe"
+    ):
+        return 64, 64, 1, True, 1.0
     if stem.startswith("env_") or stem in (
         "obj_island", "obj_island_atoll", "obj_iceberg", "obj_island_volcano",
         "obj_island_cliff", "obj_radar_rig", "obj_lighthouse_rock", "obj_reef_shoal",
-        "obj_wind_turbine_rig",
-        "obj_bermuda_obelisk", "obj_cyber_beacon_tower", "obj_crystal_arch",
-        "obj_venice_fortress", "obj_salt_pillars"
+        "obj_wind_turbine_rig"
     ):
         return 64, 64, 2, True, 1.0
     if stem in ("obj_arctic_icebreaker", "obj_cargo_tanker", "obj_sailing_schooner",
@@ -181,6 +189,11 @@ def spec_for_3d_tex(stem):
                 "obj_ghost_frigate", "obj_cyber_hydrofoil", "obj_crystal_skiff",
                 "obj_venice_gondola", "obj_salt_harvester"):
         return 64, 32, 1, True, 1.0
+    if stem in (
+        "seabed_prop_skull_reef", "seabed_prop_cable_node", "seabed_prop_geode",
+        "seabed_prop_amphora", "seabed_prop_salt_bloom"
+    ):
+        return 64, 64, 1, True, 1.0
     if stem.startswith("obj_") or stem.startswith("seabed_prop_"):
         return 32, 32, 2, True, 1.0
 
