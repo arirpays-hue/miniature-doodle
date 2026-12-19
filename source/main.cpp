@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "asset_ids.h"
+#include "splash_screens.h"
 
 static constexpr int SCR_W = 256;
 static constexpr int SCR_H = 192;
@@ -4059,6 +4060,177 @@ static bool handleHudTouch(int tx, int ty) {
     return false;
 }
 
+
+// =========================================================================
+// AUTHENTIC NINTENDO DS BOOT SPLASH:
+//   TOP SCREEN:    A.R. graphics logo on pure black background
+//   BOTTOM SCREEN: Classic Nintendo DS Health & Safety Warning
+// =========================================================================
+static void decodeSplashRle(const uint8_t* rle, int rleLen, uint8_t* dst, int dstCap) {
+    int out = 0;
+    for (int i = 0; i + 1 < rleLen && out < dstCap; i += 2) {
+        int cnt = rle[i];
+        uint8_t val = rle[i + 1];
+        while (cnt-- > 0 && out < dstCap) dst[out++] = val;
+    }
+    while (out < dstCap) dst[out++] = 0;
+}
+
+static inline u16 scaleCol15(u16 c, int scale255) {
+    if (scale255 <= 0) return (u16)BIT(15);
+    if (scale255 >= 255) return c;
+    int r = ((c & 31) * scale255) >> 8;
+    int g = (((c >> 5) & 31) * scale255) >> 8;
+    int b = (((c >> 10) & 31) * scale255) >> 8;
+    return (u16)(BIT(15) | r | (g << 5) | (b << 10));
+}
+
+static void renderSplashTopLogo(u16* fb, int fade255) {
+    fillRect(fb, 0, 0, SCR_W, SCR_H, col15(0, 0, 0));
+    if (fade255 <= 0) return;
+
+    u16 scaledPal[256];
+    scaledPal[0] = (u16)BIT(15);
+    for (int i = 1; i < 256; ++i) scaledPal[i] = scaleCol15(SPLASH_LOGO_PAL[i], fade255);
+
+    int px = 0;
+    const int totalPx = SPLASH_LOGO_W * SPLASH_LOGO_H;
+    const int rleLen = (int)sizeof(SPLASH_LOGO_RLE);
+    for (int i = 0; i + 1 < rleLen && px < totalPx; i += 2) {
+        int cnt = SPLASH_LOGO_RLE[i];
+        uint8_t val = SPLASH_LOGO_RLE[i + 1];
+        if (val == 0) {
+            px += cnt;
+            continue;
+        }
+        u16 col = scaledPal[val];
+        while (cnt-- > 0 && px < totalPx) {
+            int lx = px % SPLASH_LOGO_W;
+            int ly = px / SPLASH_LOGO_W;
+            fb[(SPLASH_LOGO_OY + ly) * SCR_W + (SPLASH_LOGO_OX + lx)] = col;
+            px++;
+        }
+    }
+}
+
+static int uploadSplashWarnTile(const uint8_t* rle, int rleLen, int w, int h, int szX, int szY) {
+    int sz = w * h;
+    decodeSplashRle(rle, rleLen, gTexStage, sz);
+    std::memcpy(gPalStage, SPLASH_WARN_PAL, 256 * sizeof(u16));
+    DC_FlushRange(gTexStage, (u32)sz);
+    DC_FlushRange(gPalStage, 256 * sizeof(u16));
+    int tid = -1;
+    glGenTextures(1, &tid);
+    if (tid >= 0) {
+        glBindTexture(0, tid);
+        glTexImage2D(0, 0, GL_RGB256, szX, szY, 0, TEXGEN_TEXCOORD, gTexStage);
+        glColorTableEXT(0, 0, 256, 0, 0, gPalStage);
+    }
+    return tid;
+}
+
+static void drawSplashQuad2D(int tid, float px, float py, float pw, float ph, int tw, int th, u8 fade) {
+    if (tid < 0) return;
+    glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0));
+    glBindTexture(0, tid);
+    glColor3b(fade, fade, fade);
+    v16 x0 = floattov16(px * (1.0f / 64.0f));
+    v16 y0 = floattov16(py * (1.0f / 64.0f));
+    v16 x1 = floattov16((px + pw) * (1.0f / 64.0f));
+    v16 y1 = floattov16((py + ph) * (1.0f / 64.0f));
+    v16 vz = floattov16(1.0f);
+    t16 u1 = inttot16(tw);
+    t16 v1 = inttot16(th);
+    glBegin(GL_QUADS);
+    glTexCoord2t16(0,  0);  glVertex3v16(x0, y0, vz);
+    glTexCoord2t16(u1, 0);  glVertex3v16(x1, y0, vz);
+    glTexCoord2t16(u1, v1); glVertex3v16(x1, y1, vz);
+    glTexCoord2t16(0,  v1); glVertex3v16(x0, y1, vz);
+    glEnd();
+}
+
+static void runBootSplash(u16* vramTop) {
+    glResetTextures();
+    int tileId[4];
+    tileId[0] = uploadSplashWarnTile(SPLASH_WARN_TILE0_RLE, (int)sizeof(SPLASH_WARN_TILE0_RLE), 128, 128, TEXTURE_SIZE_128, TEXTURE_SIZE_128);
+    tileId[1] = uploadSplashWarnTile(SPLASH_WARN_TILE1_RLE, (int)sizeof(SPLASH_WARN_TILE1_RLE), 128, 128, TEXTURE_SIZE_128, TEXTURE_SIZE_128);
+    tileId[2] = uploadSplashWarnTile(SPLASH_WARN_TILE2_RLE, (int)sizeof(SPLASH_WARN_TILE2_RLE), 128,  64, TEXTURE_SIZE_128, TEXTURE_SIZE_64);
+    tileId[3] = uploadSplashWarnTile(SPLASH_WARN_TILE3_RLE, (int)sizeof(SPLASH_WARN_TILE3_RLE), 128,  64, TEXTURE_SIZE_128, TEXTURE_SIZE_64);
+
+    int frame = 0;
+    int phase = 0; // 0 = fade-in, 1 = waiting for touch/button, 2 = fade-out
+    int fadeOutFrame = 0;
+    int lastTopFade = -1;
+
+    while (1) {
+        scanKeys();
+        u32 kd = keysDown();
+
+        int fade255 = 255;
+        if (phase == 0) {
+            fade255 = (frame * 255) / 34;
+            if (fade255 >= 255) { fade255 = 255; phase = 1; }
+        } else if (phase == 1) {
+            fade255 = 255;
+            if (frame >= 45 && (kd & (KEY_TOUCH | KEY_A | KEY_B | KEY_START | KEY_SELECT | KEY_X | KEY_Y))) {
+                playSynth(fbCrate, sizeof(fbCrate), 13200, 82);
+                phase = 2;
+                fadeOutFrame = 0;
+            }
+        } else {
+            fade255 = 255 - (fadeOutFrame * 255) / 24;
+            if (fade255 <= 0) {
+                renderSplashTopLogo(fbTop, 0);
+                DC_FlushRange(fbTop, sizeof(fbTop));
+                glClearColor(0, 0, 0, 31);
+                glFlush(GL_TRANS_MANUALSORT);
+                swiWaitForVBlank();
+                dmaCopy(fbTop, vramTop, sizeof(fbTop));
+                break;
+            }
+            fadeOutFrame++;
+        }
+
+        bool updateTop = (fade255 != lastTopFade);
+        if (updateTop) {
+            renderSplashTopLogo(fbTop, fade255);
+            DC_FlushRange(fbTop, sizeof(fbTop));
+            lastTopFade = fade255;
+        }
+
+        glClearColor(0, 0, 0, 31);
+        glViewport(0, 0, 255, 191);
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+        glOrtho(0.0f, 4.0f, 3.0f, 0.0f, -4.0f, 4.0f);
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+
+        u8 fb = (u8)fade255;
+        drawSplashQuad2D(tileId[0],   0.0f,   0.0f, 128.0f, 128.0f, 128, 128, fb);
+        drawSplashQuad2D(tileId[1], 128.0f,   0.0f, 128.0f, 128.0f, 128, 128, fb);
+        drawSplashQuad2D(tileId[2],   0.0f, 128.0f, 128.0f,  64.0f, 128,  64, fb);
+        drawSplashQuad2D(tileId[3], 128.0f, 128.0f, 128.0f,  64.0f, 128,  64, fb);
+
+        // Authentic Nintendo DS pulsing prompt on "Touch the Touch Screen to continue."
+        if (phase == 1) {
+            float pulse = 0.5f - 0.5f * fastCos((float)(frame - 34) * 0.075f);
+            int maskA = (int)(pulse * 22.0f);
+            if (maskA > 0) {
+                hudRect(16.0f, 165.0f, 224.0f, 22.0f, 0, 0, 0, maskA, 25, 2.5f);
+            }
+        } else if (phase == 0) {
+            hudRect(16.0f, 165.0f, 224.0f, 22.0f, 0, 0, 0, 31, 25, 2.5f);
+        }
+
+        glFlush(GL_TRANS_MANUALSORT);
+        swiWaitForVBlank();
+        if (updateTop) dmaCopy(fbTop, vramTop, sizeof(fbTop));
+        frame++;
+    }
+    glResetTextures();
+}
+
 int main() {
     lcdMainOnBottom();
     videoSetMode(MODE_0_3D);
@@ -4080,10 +4252,11 @@ int main() {
     glClearDepth(GL_MAX_DEPTH);
     glViewport(0, 0, 255, 191);
 
-    fillRect(fbTop, 0, 0, SCR_W, SCR_H, rgb8(6, 22, 42));
-    drawText(fbTop, 36, 82, "NAVAL BATTLESHIP 3D", rgb8(120, 228, 255), 2);
-    drawText(fbTop, 56, 108, "LOADING 3D HD TEXTURES...", rgb8(230, 245, 255), 1);
+    // Start cleanly on pure black before boot splash fades in
+    fillRect(fbTop, 0, 0, SCR_W, SCR_H, col15(0, 0, 0));
     DC_FlushRange(fbTop, sizeof(fbTop));
+    glClearColor(0, 0, 0, 31);
+    glFlush(GL_TRANS_MANUALSORT);
     swiWaitForVBlank();
     dmaCopy(fbTop, vramTop, sizeof(fbTop));
 
@@ -4095,6 +4268,10 @@ int main() {
     bool loadedSave = loadProgress(gAudioOn);
     initNitroPacks();
     G.shuffleSessionTheaters();
+
+    // Show Top Screen A.R. graphics Logo + Bottom Screen Nintendo DS Health & Safety Warning
+    runBootSplash(vramTop);
+
     G.initStage(gSavedStage, false);
     if (loadedSave && (gSavedStage > 1 || gBestScore > 0)) {
         char buf[56];
