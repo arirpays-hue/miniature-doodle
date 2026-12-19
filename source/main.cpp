@@ -1,5 +1,6 @@
 #include <nds.h>
 #include <filesystem.h>
+#include <fat.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -277,6 +278,112 @@ static bool initNitroPacks() {
     }
     gNitroOk = (gGfxCount > 0 || gSfxCount > 0);
     return gNitroOk;
+}
+
+// =========================================================================
+// AUTOMATIC SAVE SYSTEM (FAT / SD CARD VIA BLOCKSDS libnds fat.h)
+// Saves current stage, max stage reached, all-time best score & audio pref.
+// =========================================================================
+static bool gFatOk = false;
+static char gSavePath[256] = "fat:/NavalBattleshipDS.sav";
+static int gSavedStage = 1;
+static int gMaxStage = 1;
+static int gBestScore = 0;
+
+static inline void putLE32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+static inline uint32_t getLE32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline uint32_t calcSaveCsum(uint32_t ver, int st, int maxSt, int best, uint32_t aud) {
+    return (ver * 2654435761u) ^
+           ((uint32_t)st * 0x9E3779B1u) ^
+           ((uint32_t)maxSt * 0x85EBCA77u) ^
+           ((uint32_t)best * 0xC2B2AE3Du) ^
+           (aud * 0x27D4EB2Fu) ^
+           0x5A17C3E9u;
+}
+
+static void initSaveStorage() {
+    gFatOk = fatInitDefault();
+    if (!gFatOk) return;
+    char* cwd = fatGetDefaultCwd();
+    const char* base = (cwd && cwd[0]) ? cwd : fatGetDefaultDrive();
+    if (!base || !base[0]) base = "fat:/";
+    size_t blen = std::strlen(base);
+    bool hasSlash = (blen > 0 && base[blen - 1] == '/');
+    std::snprintf(gSavePath, sizeof(gSavePath), hasSlash ? "%sNavalBattleshipDS.sav" : "%s/NavalBattleshipDS.sav", base);
+    if (cwd) std::free(cwd);
+}
+
+static bool loadProgress(bool& outAudioOn) {
+    gSavedStage = 1;
+    gMaxStage = 1;
+    gBestScore = 0;
+    if (!gFatOk) return false;
+
+    FILE* f = std::fopen(gSavePath, "rb");
+    if (!f) return false;
+    uint8_t buf[28];
+    size_t got = std::fread(buf, 1, sizeof(buf), f);
+    std::fclose(f);
+    if (got != sizeof(buf)) return false;
+    if (buf[0] != 'N' || buf[1] != 'B' || buf[2] != 'D' || buf[3] != 'S') return false;
+
+    uint32_t ver   = getLE32(buf + 4);
+    int st         = (int)getLE32(buf + 8);
+    int maxSt      = (int)getLE32(buf + 12);
+    int best       = (int)getLE32(buf + 16);
+    uint32_t aud   = getLE32(buf + 20);
+    uint32_t csum  = getLE32(buf + 24);
+    if (ver != 1u || csum != calcSaveCsum(ver, st, maxSt, best, aud)) return false;
+
+    if (st < 1) st = 1; else if (st > 100) st = 100;
+    if (maxSt < st) maxSt = st; else if (maxSt > 100) maxSt = 100;
+    if (best < 0) best = 0;
+
+    gSavedStage = st;
+    gMaxStage = maxSt;
+    gBestScore = best;
+    outAudioOn = (aud != 0u);
+    return true;
+}
+
+static bool saveProgress(int curStage, int bestScore, bool audioOn) {
+    if (curStage < 1) curStage = 1; else if (curStage > 100) curStage = 100;
+    if (bestScore < 0) bestScore = 0;
+    gSavedStage = curStage;
+    if (curStage > gMaxStage) gMaxStage = curStage;
+    if (bestScore > gBestScore) gBestScore = bestScore;
+    if (!gFatOk) return false;
+
+    uint8_t buf[28];
+    uint32_t ver = 1u;
+    uint32_t aud = audioOn ? 1u : 0u;
+    buf[0] = 'N'; buf[1] = 'B'; buf[2] = 'D'; buf[3] = 'S';
+    putLE32(buf + 4,  ver);
+    putLE32(buf + 8,  (uint32_t)gSavedStage);
+    putLE32(buf + 12, (uint32_t)gMaxStage);
+    putLE32(buf + 16, (uint32_t)gBestScore);
+    putLE32(buf + 20, aud);
+    putLE32(buf + 24, calcSaveCsum(ver, gSavedStage, gMaxStage, gBestScore, aud));
+
+    FILE* f = std::fopen(gSavePath, "wb");
+    if (!f) return false;
+    size_t wrote = std::fwrite(buf, 1, sizeof(buf), f);
+    std::fclose(f);
+    return wrote == sizeof(buf);
+}
+
+static void resetProgress(bool audioOn) {
+    gSavedStage = 1;
+    gMaxStage = 1;
+    gBestScore = 0;
+    saveProgress(1, 0, audioOn);
 }
 
 static inline const u16* getGfxPixels(GfxId id, int& w, int& h) {
@@ -793,6 +900,7 @@ struct NavalGame {
     bool autoReturnEnemy = false;
     bool playerTurn = true;
     int status = 0;
+    int statusLockFrames = 0;
     int enemyDelayFrames = 0;
     int returnDelayFrames = 0;
 
@@ -908,7 +1016,7 @@ struct NavalGame {
             specs[nSpec++] = {SH_GUNBOAT,    "INTERCEPT", 1};
         }
 
-        for (int retry = 0; retry < 30; ++retry) {
+        for (int retry = 0; retry < 80; ++retry) {
             bool occ[MAX_GRID][MAX_GRID] = {};
             outCnt = 0;
             bool okAll = true;
@@ -942,9 +1050,20 @@ struct NavalGame {
             if (okAll) return;
         }
         outCnt = 0;
+        bool fbOcc[MAX_GRID][MAX_GRID] = {};
         for (int i = 0; i < nSpec; ++i) {
-            int r = (i * 2 < gridN) ? (i * 2) : (gridN - 1);
-            outArr[outCnt++] = {i, specs[i].cls, specs[i].nm, specs[i].len, 0, r, true, 0.0f};
+            bool placed = false;
+            for (int r = 0; r < gridN && !placed; ++r) {
+                for (int c0 = 0; c0 <= gridN - specs[i].len && !placed; ++c0) {
+                    bool ok = true;
+                    for (int k = 0; k < specs[i].len; ++k) if (fbOcc[r][c0 + k]) { ok = false; break; }
+                    if (ok) {
+                        for (int k = 0; k < specs[i].len; ++k) fbOcc[r][c0 + k] = true;
+                        outArr[outCnt++] = {i, specs[i].cls, specs[i].nm, specs[i].len, c0, r, true, 0.0f};
+                        placed = true;
+                    }
+                }
+            }
         }
     }
 
@@ -1064,7 +1183,7 @@ struct NavalGame {
         }
     }
 
-    void initStage(int newStage) {
+    void initStage(int newStage, bool persistSave = true) {
         stage = (newStage < 1) ? 1 : (newStage > 100 ? 100 : newStage);
         theaterIdx = theaterOrder[(stage - 1) % MAX_THEATERS];
         gridN = gridForStage(stage);
@@ -1110,7 +1229,7 @@ struct NavalGame {
         enemySpecialCd = 1;
 
         showPlayerOnBot = false; autoReturnEnemy = false; playerTurn = true;
-        status = 0; enemyDelayFrames = 0; returnDelayFrames = 0;
+        status = 0; statusLockFrames = 0; enemyDelayFrames = 0; returnDelayFrames = 0;
         cursorC = gridN / 2; cursorR = gridN / 2;
         hitStreak = 0; turnHits = 0; enemyTurnNum = 0;
         shotsFired = 0; totalHits = 0; score = 0;
@@ -1134,6 +1253,7 @@ struct NavalGame {
                 default: setTicker("CRIMSON ARMADA DEPLOYED - STRIKE SMART!"); break;
             }
         }
+        if (persistSave) saveProgress(stage, gBestScore, gAudioOn);
         playRadioCat(RC_START, 2, 118);
     }
 
@@ -1155,7 +1275,7 @@ struct NavalGame {
         }
     }
 
-    void resolvePlayerImpacts(const int* cols, const int* rows, int count, bool fromSpecial, bool suppressMissSplashes = false) {
+    void resolvePlayerImpacts(const int* cols, const int* rows, int count, bool fromSpecial, bool suppressMissSplashes = false, bool suppressTurnEnd = false) {
         int qC[MAX_GRID * MAX_GRID], qR[MAX_GRID * MAX_GRID];
         bool vis[MAX_GRID][MAX_GRID] = {};
         int qHead = 0, qTail = 0;
@@ -1185,7 +1305,7 @@ struct NavalGame {
                         }
                     } else {
                         anyCrate = true;
-                        score += 300;
+                        score += 300; if (score > gBestScore) gBestScore = score;
                         playSynth(fbCrate, sizeof(fbCrate), 11025, 110);
                         bool repaired = false;
                         if (rndInt(2) == 0) {
@@ -1221,7 +1341,7 @@ struct NavalGame {
                     sunkShip = &enemyShips[hitIdx];
                     if (enemyShips[hitIdx].sinkAnim == 0.0f) enemyShips[hitIdx].sinkAnim = 0.01f;
                 }
-                score += (sunk ? 250 : 100) * (1 + (hitStreak < 3 ? hitStreak : 3));
+                score += (sunk ? 250 : 100) * (1 + (hitStreak < 3 ? hitStreak : 3)); if (score > gBestScore) gBestScore = score;
                 spawnFx(false, 0, tc + 0.5f, tr + 0.5f, sunk ? 1.5f : 1.05f);
                 shakeMag = sunk ? 5.5f : 3.0f;
             } else {
@@ -1234,10 +1354,16 @@ struct NavalGame {
         for (int s = 0; s < enemyShipCount; ++s) if (!isShipSunk(enemyShips[s], enemyFog)) { allDead = false; break; }
         if (allDead) {
             status = 1;
+            statusLockFrames = 75; // 1.25s grace period so rapid tapping never accidentally skips a stage!
+            enemyDelayFrames = 0;
+            returnDelayFrames = 0;
             score = ((score > 300) ? score : 300) + stage * 30;
+            if (score > gBestScore) gBestScore = score;
+            int nextSt = (stage < 100) ? (stage + 1) : 100;
+            saveProgress(nextSt, gBestScore, gAudioOn);
             playSfxId(SFX_ENV_VICTORY_FANFARE, 118);
             playRadioCat(RC_SUNK, 4, 124);
-            setTicker("VICTORY! TAP OR PRESS A FOR NEXT STAGE");
+            setTicker(gFatOk ? "VICTORY! PROGRESS AUTO-SAVED!" : "VICTORY! SECTOR CLEARED!");
             return;
         }
 
@@ -1267,7 +1393,9 @@ struct NavalGame {
                 playRadioCat(RC_CRATE, 2, 118);
             }
 
-            if (anyMine) {
+            if (suppressTurnEnd) {
+                if (sunkShip) { char buf[56]; std::snprintf(buf, sizeof(buf), "AIRSTRIKE SUNK %s!", sunkShip->name); setTicker(buf); }
+            } else if (anyMine) {
                 setTicker("MINE DETONATED 3X3! ENEMY RETURNS FIRE!");
                 startEnemyTurn();
             } else if (fromSpecial) {
@@ -1283,11 +1411,15 @@ struct NavalGame {
                 startEnemyTurn();
             }
         } else {
-            hitStreak = 0; turnHits = 0;
-            playSfxId(SFX_ENV_PREDATION_SPLASH, 102);
-            if (rndInt(100) < 44) playRadioCat(RC_MISS, 2, 108);
-            setTicker("SPLASH! ENEMY RETURNING FIRE...");
-            startEnemyTurn();
+            if (!suppressTurnEnd) {
+                hitStreak = 0; turnHits = 0;
+                playSfxId(SFX_ENV_PREDATION_SPLASH, 102);
+                if (rndInt(100) < 44) playRadioCat(RC_MISS, 2, 108);
+                setTicker("SPLASH! ENEMY RETURNING FIRE...");
+                startEnemyTurn();
+            } else {
+                playSfxId(SFX_ENV_PREDATION_SPLASH, 92);
+            }
         }
     }
 
@@ -1336,8 +1468,13 @@ struct NavalGame {
             for (int s = 0; s < playerShipCount; ++s) if (!isShipSunk(playerShips[s], playerHits)) { allLost = false; break; }
             if (allLost) {
                 status = 2;
+                statusLockFrames = 75;
+                enemyDelayFrames = 0;
+                returnDelayFrames = 0;
+                if (score > gBestScore) gBestScore = score;
+                saveProgress(stage, gBestScore, gAudioOn);
                 playSfxId(SFX_ENV_DEFEAT_HORN, 118);
-                setTicker("DEFEAT! TAP OR PRESS A TO RETRY");
+                setTicker("DEFEAT! FLEET DESTROYED!");
                 return;
             }
         } else {
@@ -1586,7 +1723,7 @@ struct NavalGame {
     }
 
     void fireAtCell(int c, int r) {
-        if (status != 0) { initStage(status == 1 ? stage + 1 : stage); return; }
+        if (status != 0) { if (statusLockFrames <= 0) initStage(status == 1 ? stage + 1 : stage); return; }
         if (showPlayerOnBot) { tryRotatePlayerShip(c, r); return; }
         if (!playerTurn || hasActiveProjectiles()) return;
         if (c < 0 || c >= gridN || r < 0 || r >= gridN) return;
@@ -1756,8 +1893,14 @@ struct NavalGame {
             }
         }
 
-        if (enemyDelayFrames > 0 && --enemyDelayFrames == 0) executeEnemyTurn();
-        if (returnDelayFrames > 0 && --returnDelayFrames == 0) {
+        if (statusLockFrames > 0) {
+            --statusLockFrames;
+            if (statusLockFrames == 0 && status != 0) {
+                setTicker(status == 1 ? "VICTORY! TAP OR PRESS A FOR NEXT STAGE" : "DEFEAT! TAP OR PRESS A TO RETRY");
+            }
+        }
+        if (status == 0 && enemyDelayFrames > 0 && --enemyDelayFrames == 0) executeEnemyTurn();
+        if (status == 0 && returnDelayFrames > 0 && --returnDelayFrames == 0) {
             showPlayerOnBot = false; autoReturnEnemy = false; playerTurn = true;
         }
 
@@ -1838,8 +1981,9 @@ struct NavalGame {
                     int rem = 0;
                     for (int m = 0; m < jets[i].pendingCount; ++m) if (jets[i].pendingCols[m] >= 0) rem++;
                     int tr = jets[i].row;
+                    if (status != 0) { jets[i].active = false; break; }
                     if (jets[i].enemy) resolveEnemyImpacts(&col, &tr, 1, rem == 0);
-                    else resolvePlayerImpacts(&col, &tr, 1, rem == 0);
+                    else resolvePlayerImpacts(&col, &tr, 1, rem == 0, false, rem > 0);
                 }
             }
             if (jets[i].prog >= 1.15f) jets[i].active = false;
@@ -2118,15 +2262,14 @@ static void drawOceanBoard(u16* fb, int bx, int by, int bw, int bh, bool isPlaye
     }
 
     static const GfxId FIRE8[8] = {GFX_VFX_FIRE_0,GFX_VFX_FIRE_1,GFX_VFX_FIRE_2,GFX_VFX_FIRE_3,GFX_VFX_FIRE_4,GFX_VFX_FIRE_5,GFX_VFX_FIRE_6,GFX_VFX_FIRE_7};
-    static const GfxId MISS4[4] = {GFX_VFX_MISS_0,GFX_VFX_MISS_1,GFX_VFX_MISS_2,GFX_VFX_MISS_3};
     int fireIdx = ((int)(G.timeSec * 12.0f)) & 7;
     for (int r = 0; r < n; ++r) {
         for (int c = 0; c < n; ++c) {
             uint8_t st = board[r][c];
             int cx = gx0 + c * cell, cy = gy0 + r * cell;
             if (st == 1) {
-                if (gGfxCount > 0) blitGfx(fb, MISS4[(c + r * 3) & 3], cx + 2, cy + 2, cell - 4, cell - 4, false, false, 22, bx, by, bx + bw, by + bh);
-                else drawCircleA(fb, cx + cell / 2, cy + cell / 2, cell / 4, rgb8(190, 238, 255), 20);
+                if (gGfxCount > 0) blitGfx(fb, GFX_VFX_MISS_RING, cx + 2, cy + 2, cell - 4, cell - 4, false, false, 26, bx, by, bx + bw, by + bh);
+                else drawCircleA(fb, cx + cell / 2, cy + cell / 2, cell / 4, rgb8(190, 238, 255), 22);
             } else if (st == 2) {
                 bool submerged = false;
                 for (int s = 0; s < sCnt; ++s)
@@ -2286,7 +2429,7 @@ static void renderTopScreen() {
     drawRect(fbTop, 174, 14, 78, 166, rgb8(36, 78, 114));
     drawText(fbTop, 177, 19, th.name, rgb8(140, 232, 255));
 
-    int rcx = 213, rcy = 48, rr = 19;
+    int rcx = 213, rcy = 44, rr = 16;
     fillCircleA(fbTop, rcx, rcy, rr, rgb8(6, 36, 32), 31);
     drawCircleA(fbTop, rcx, rcy, rr, rgb8(46, 230, 166), 24);
     drawCircleA(fbTop, rcx, rcy, rr / 2, rgb8(30, 130, 100), 18);
@@ -2299,24 +2442,27 @@ static void renderTopScreen() {
 
     char line[24];
     std::snprintf(line, sizeof(line), "SCORE:%d", G.score);
-    drawText(fbTop, 178, 74, line, rgb8(255, 224, 96));
+    drawText(fbTop, 178, 65, line, rgb8(255, 224, 96));
+    std::snprintf(line, sizeof(line), "BEST:%d", gBestScore);
+    drawText(fbTop, 178, 74, line, rgb8(120, 240, 255));
     std::snprintf(line, sizeof(line), "STREAK:X%d", G.hitStreak);
-    drawText(fbTop, 178, 84, line, rgb8(255, 148, 64));
+    drawText(fbTop, 178, 83, line, rgb8(255, 148, 64));
     int acc = (G.shotsFired > 0) ? ((G.totalHits * 100) / G.shotsFired) : 100;
     std::snprintf(line, sizeof(line), "ACC:%d%%", acc);
-    drawText(fbTop, 178, 94, line, rgb8(180, 225, 255));
+    drawText(fbTop, 178, 92, line, rgb8(180, 225, 255));
 
-    fillRect(fbTop, 178, 104, 70, 1, rgb8(36, 78, 114));
+    fillRect(fbTop, 178, 101, 70, 1, rgb8(36, 78, 114));
     std::snprintf(line, sizeof(line), "YOU:%d/%d", pAlive, G.playerShipCount);
-    drawText(fbTop, 178, 110, line, rgb8(80, 235, 175));
+    drawText(fbTop, 178, 106, line, rgb8(80, 235, 175));
     std::snprintf(line, sizeof(line), "FOE:%d/%d", eAlive, G.enemyShipCount);
-    drawText(fbTop, 178, 120, line, rgb8(255, 102, 118));
+    drawText(fbTop, 178, 115, line, rgb8(255, 102, 118));
 
-    fillRect(fbTop, 178, 131, 70, 1, rgb8(36, 78, 114));
-    drawText(fbTop, 178, 137, "X:SWAP BOARD", rgb8(150, 180, 205));
-    drawText(fbTop, 178, 146, "L/R:WEAPONS", rgb8(150, 180, 205));
-    drawText(fbTop, 178, 155, gAudioOn ? "Y:SFX ON" : "Y:SFX OFF", gAudioOn ? rgb8(90, 235, 170) : rgb8(220, 90, 90));
-    drawText(fbTop, 178, 164, "SEL:+1 (+R:+10)", rgb8(150, 180, 205));
+    fillRect(fbTop, 178, 124, 70, 1, rgb8(36, 78, 114));
+    drawText(fbTop, 178, 129, "X:SWAP BOARD", rgb8(150, 180, 205));
+    drawText(fbTop, 178, 138, "L/R:WEAPONS", rgb8(150, 180, 205));
+    drawText(fbTop, 178, 147, gAudioOn ? "Y:SFX ON" : "Y:SFX OFF", gAudioOn ? rgb8(90, 235, 170) : rgb8(220, 90, 90));
+    drawText(fbTop, 178, 156, "START:RETRY", rgb8(150, 180, 205));
+    drawText(fbTop, 178, 165, gFatOk ? "AUTO-SAVE ON" : "SAVE:NO SD", gFatOk ? rgb8(80, 235, 175) : rgb8(190, 160, 95));
 
     fillRect(fbTop, 0, 181, SCR_W, 11, G.alertFlash > 0.1f ? rgb8(120, 24, 34) : rgb8(12, 30, 50));
     drawText(fbTop, 5, 184, G.ticker, rgb8(245, 248, 255));
@@ -2326,7 +2472,9 @@ static void renderBottomScreen() {
     fillRect(fbBot, 0, 0, SCR_W, SCR_H, rgb8(5, 14, 24));
     drawOceanBoard(fbBot, 0, 0, SCR_W, 168, G.showPlayerOnBot, true);
 
-    drawText(fbBot, 4, 4, G.showPlayerOnBot ? "MY FLEET" : "ATTACK!", G.showPlayerOnBot ? rgb8(80, 240, 180) : rgb8(255, 130, 90));
+    if (G.showPlayerOnBot) drawText(fbBot, 4, 4, "MY FLEET", rgb8(80, 240, 180));
+    else if (!G.playerTurn || G.hasActiveProjectiles()) drawText(fbBot, 4, 4, "WAIT...", rgb8(255, 95, 110));
+    else drawText(fbBot, 4, 4, "ATTACK!", rgb8(255, 215, 90));
     if (G.showPlayerOnBot && G.shotsFired == 0) drawText(fbBot, 4, 13, "TAP:ROT", rgb8(255, 225, 110));
 
     fillRect(fbBot, 0, 168, SCR_W, 24, rgb8(8, 20, 34));
@@ -2365,13 +2513,18 @@ static void renderBottomScreen() {
         fillRectA(fbBot, 28, 60, 200, 48, rgb8(8, 22, 38), 28);
         drawRect(fbBot, 28, 60, 200, 48, G.status == 1 ? rgb8(255, 220, 80) : rgb8(255, 80, 95));
         drawText(fbBot, 54, 70, G.status == 1 ? "SECTOR CLEARED!" : "FLEET DESTROYED!", G.status == 1 ? rgb8(255, 230, 90) : rgb8(255, 100, 110), 2);
-        drawText(fbBot, 48, 92, G.status == 1 ? "TAP OR PRESS A: NEXT STAGE" : "TAP OR PRESS A: RETRY", rgb8(220, 242, 255));
+        const char* hint = (G.statusLockFrames > 0) ? "STAND BY..." : (G.status == 1 ? "TAP OR PRESS A: NEXT STAGE" : "TAP OR PRESS A: RETRY");
+        drawText(fbBot, (G.statusLockFrames > 0) ? 104 : 48, 92, hint, rgb8(220, 242, 255));
     }
 }
 
 static void handleTouch(int tx, int ty) {
-    if (G.status != 0) { G.initStage(G.status == 1 ? G.stage + 1 : G.stage); return; }
+    if (G.status != 0) {
+        if (G.statusLockFrames <= 0) G.initStage(G.status == 1 ? G.stage + 1 : G.stage);
+        return;
+    }
     if (ty >= 168) {
+        if (tx < 3) return;
         int idx = (tx - 3) / 36;
         if (idx < 0 || idx > 6) return;
         if (idx == 6) {
@@ -2396,6 +2549,7 @@ static void handleTouch(int tx, int ty) {
     int cell = 168 / G.gridN;
     int span = cell * G.gridN;
     int gx0 = (SCR_W - span) / 2, gy0 = (168 - span) / 2;
+    if (tx < gx0 || tx >= gx0 + span || ty < gy0 || ty >= gy0 + span) return;
     int c = (tx - gx0) / cell, r = (ty - gy0) / cell;
     if (c >= 0 && c < G.gridN && r >= 0 && r < G.gridN) {
         G.cursorC = c; G.cursorR = r;
@@ -2429,9 +2583,16 @@ int main() {
     soundEnable();
     swiWaitForVBlank();
     buildFallbackSfx();
+    initSaveStorage();
+    bool loadedSave = loadProgress(gAudioOn);
     initNitroPacks();
     G.shuffleSessionTheaters();
-    G.initStage(1);
+    G.initStage(gSavedStage, false);
+    if (loadedSave && (gSavedStage > 1 || gBestScore > 0)) {
+        char buf[56];
+        std::snprintf(buf, sizeof(buf), "RESUMED STAGE %d | BEST SCORE: %d", gSavedStage, gBestScore);
+        G.setTicker(buf);
+    }
 
     touchPosition touch;
     bool prevTouch = false;
@@ -2449,11 +2610,19 @@ int main() {
         if (kd & KEY_RIGHT) { if (++G.cursorC >= G.gridN) G.cursorC = 0; }
         if (kd & KEY_A)     { G.fireAtCell(G.cursorC, G.cursorR); }
         if (kd & KEY_X)     { G.showPlayerOnBot = !G.showPlayerOnBot; }
-        if (kd & KEY_Y)     { gAudioOn = !gAudioOn; updateAudioAmbience(SFX_NONE); }
-        if (kd & KEY_START) { G.initStage(G.stage); }
-        if (kd & KEY_SELECT){ G.initStage(G.stage + ((kh & KEY_R) ? 10 : 1)); }
+        if (kd & KEY_Y)     { gAudioOn = !gAudioOn; updateAudioAmbience(SFX_NONE); saveProgress(G.stage, gBestScore, gAudioOn); }
+        if (kd & KEY_START) {
+            if ((kh & KEY_L) && (kh & KEY_R)) {
+                resetProgress(gAudioOn);
+                G.initStage(1, false);
+                G.setTicker("SAVED PROGRESS RESET TO STAGE 1!");
+            } else {
+                G.initStage(G.stage, false);
+            }
+        }
+        if ((kd & KEY_SELECT) && (kh & KEY_L) && (kh & KEY_R)) { G.initStage(G.stage + 1); }
         if (kd & (KEY_L | KEY_R)) {
-            if (!(kd & KEY_SELECT)) {
+            if (!(kh & KEY_SELECT)) {
                 int dir = (kd & KEY_R) ? 1 : -1;
                 int w = (int)G.activeWeapon;
                 for (int step = 0; step < 5; ++step) {
@@ -2465,8 +2634,10 @@ int main() {
 
         if (kh & KEY_TOUCH) {
             touchRead(&touch);
-            if (!prevTouch) { handleTouch(touch.px, touch.py); forceTop = true; }
-            prevTouch = true;
+            if (touch.px != 0 || touch.py != 0) {
+                if (!prevTouch) { handleTouch(touch.px, touch.py); forceTop = true; }
+                prevTouch = true;
+            }
         } else {
             prevTouch = false;
         }
