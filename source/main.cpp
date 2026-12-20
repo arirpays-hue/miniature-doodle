@@ -219,6 +219,23 @@ static uint32_t gGfxCount = 0;
 static FILE* gSfxFile = nullptr;
 static SfxPakEntry gSfxTable[SFX_COUNT + 8];
 static uint32_t gSfxCount = 0;
+
+struct LoadingPairEntry {
+    int32_t  regionId;
+    uint32_t topPalOff;
+    uint32_t topRleOff;
+    uint32_t topRleLen;
+    uint32_t botPalOff;
+    uint32_t botTileOff[4];
+    uint32_t botTileLen[4];
+};
+static constexpr int MAX_LOADING_PAIRS = 48;
+static FILE* gLoadFile = nullptr;
+static LoadingPairEntry gLoadTable[MAX_LOADING_PAIRS];
+static uint32_t gLoadCount = 0;
+static int gLastLoadingPair = -1;
+static u16* gVramTopPtr = nullptr;
+
 static bool gNitroOk = false;
 
 static int gTexHandle[GFX_COUNT + 8];
@@ -259,6 +276,19 @@ static bool initNitroPacks() {
             }
         }
     }
+    gLoadFile = std::fopen("nitro:/loading.pak", "rb");
+    if (gLoadFile) {
+        char magic[4]; uint32_t cnt = 0;
+        if (std::fread(magic, 1, 4, gLoadFile) == 4 &&
+            std::memcmp(magic, "NLDS", 4) == 0 &&
+            std::fread(&cnt, 1, 4, gLoadFile) == 4) {
+            if (cnt > (uint32_t)MAX_LOADING_PAIRS) cnt = (uint32_t)MAX_LOADING_PAIRS;
+            if (std::fread(gLoadTable, sizeof(LoadingPairEntry), cnt, gLoadFile) == cnt) {
+                gLoadCount = cnt;
+            }
+        }
+    }
+
     gNitroOk = (gGfxCount > 0 || gSfxCount > 0);
     return gNitroOk;
 }
@@ -4641,6 +4671,8 @@ static void applyUserPrefsToCam() {
     gCam.followEnabled = gPrefFollowCam;
 }
 
+static void runLoadingScreen(u16* vramTop, int targetStage, int targetTheater, bool isSkirmish);
+
 static void launchBattleFromMenu(int slotIdx, int stageNum, int forcedTheater, bool isNewSlot, bool asSkirmish = false, Difficulty newDiff = DIFF_NORMAL) {
     if (slotIdx >= 0 && slotIdx < SAVE_SLOTS) gActiveSlot = slotIdx;
     if (!isStageBiomeSelectUnlocked()) {
@@ -4670,6 +4702,9 @@ static void launchBattleFromMenu(int slotIdx, int stageNum, int forcedTheater, b
     gInMenuMode = false;
     stopMenuBgm();
     gSkirmishRun = asSkirmish;
+    if (gVramTopPtr) {
+        runLoadingScreen(gVramTopPtr, stageNum, forcedTheater, asSkirmish);
+    }
     G.initStage(stageNum, !asSkirmish, forcedTheater);
     if (asSkirmish) {
         playRadioCat(RC_START, 2, 118);
@@ -6153,6 +6188,311 @@ static void runIntroStory(u16* vramTop) {
     glResetTextures();
 }
 
+
+// =========================================================================
+// STYLIZED DUAL-SCREEN LOADING SCREEN (36 CURATED PAIRS = 72 HD IMAGES!)
+//   TOP SCREEN:    Full-bleed HD biome/arsenal/tip diorama + intel header
+//   BOTTOM SCREEN: Stylized naval briefing card + live 60 FPS progress dock
+//   CONTROLS:      L/R flip tips live | A/START/TAP quick-deploy
+// =========================================================================
+static void streamRleFromFile(FILE* f, uint32_t offset, uint32_t rleLen, uint8_t* dst, int dstCap) {
+    if (!f || !dst || dstCap <= 0) return;
+    std::fseek(f, (long)offset, SEEK_SET);
+    uint8_t chunk[512]; // Even size: always reads whole (count, val) pairs!
+    uint32_t rem = rleLen;
+    int out = 0;
+    while (rem >= 2u && out < dstCap) {
+        uint32_t want = (rem < (uint32_t)sizeof(chunk)) ? (rem & ~1u) : (uint32_t)sizeof(chunk);
+        if (want < 2u) break;
+        uint32_t got = (uint32_t)std::fread(chunk, 1, want, f);
+        got &= ~1u;
+        if (got < 2u) break;
+        rem -= got;
+        for (uint32_t i = 0; i < got && out < dstCap; i += 2u) {
+            int cnt = chunk[i];
+            uint8_t val = chunk[i + 1u];
+            while (cnt-- > 0 && out < dstCap) dst[out++] = val;
+        }
+    }
+    while (out < dstCap) dst[out++] = 0;
+}
+
+static int uploadLoadingBgTileFromFile(uint32_t rleOff, uint32_t rleLen, const u16* pal256, int w, int h, int szX, int szY) {
+    int sz = w * h;
+    streamRleFromFile(gLoadFile, rleOff, rleLen, gTexStage, sz);
+    std::memcpy(gPalStage, pal256, 256 * sizeof(u16));
+    DC_FlushRange(gTexStage, (u32)sz);
+    DC_FlushRange(gPalStage, 256 * sizeof(u16));
+    int tid = -1;
+    glGenTextures(1, &tid);
+    if (tid >= 0) {
+        glBindTexture(0, tid);
+        glTexImage2D(0, 0, GL_RGB256, szX, szY, 0, TEXGEN_TEXCOORD, gTexStage);
+        glColorTableEXT(0, 0, 256, 0, 0, gPalStage);
+    }
+    return tid;
+}
+
+static bool loadLoadingPairAssets(int pairIdx, uint8_t* topIdxBuf, u16 topPal[256], int botTile[4]) {
+    for (int i = 0; i < 4; ++i) botTile[i] = -1;
+    glResetTextures();
+    uploadFontAtlas3D();
+    if (!gLoadFile || gLoadCount == 0 || pairIdx < 0 || (uint32_t)pairIdx >= gLoadCount) return false;
+
+    const LoadingPairEntry& e = gLoadTable[pairIdx];
+    std::fseek(gLoadFile, (long)e.topPalOff, SEEK_SET);
+    if (std::fread(topPal, 2, 256, gLoadFile) != 256) return false;
+    if (topIdxBuf) {
+        streamRleFromFile(gLoadFile, e.topRleOff, e.topRleLen, topIdxBuf, SCR_W * SCR_H);
+    }
+
+    u16 botPal[256];
+    std::fseek(gLoadFile, (long)e.botPalOff, SEEK_SET);
+    if (std::fread(botPal, 2, 256, gLoadFile) != 256) return false;
+
+    botTile[0] = uploadLoadingBgTileFromFile(e.botTileOff[0], e.botTileLen[0], botPal, 128, 128, TEXTURE_SIZE_128, TEXTURE_SIZE_128);
+    botTile[1] = uploadLoadingBgTileFromFile(e.botTileOff[1], e.botTileLen[1], botPal, 128, 128, TEXTURE_SIZE_128, TEXTURE_SIZE_128);
+    botTile[2] = uploadLoadingBgTileFromFile(e.botTileOff[2], e.botTileLen[2], botPal, 128,  64, TEXTURE_SIZE_128, TEXTURE_SIZE_64);
+    botTile[3] = uploadLoadingBgTileFromFile(e.botTileOff[3], e.botTileLen[3], botPal, 128,  64, TEXTURE_SIZE_128, TEXTURE_SIZE_64);
+    return true;
+}
+
+static void renderLoadingTopImage(u16* fb, const uint8_t* topIdxBuf, const u16 topPal[256],
+                                  int fade255, int targetStage, const TheaterDef& th) {
+    if (fade255 <= 0) {
+        fillRect(fb, 0, 0, SCR_W, SCR_H, col15(0, 0, 0));
+        return;
+    }
+    if (topIdxBuf) {
+        u16 scaledPal[256];
+        for (int i = 0; i < 256; ++i) scaledPal[i] = scaleCol15(topPal[i], fade255);
+        const int totalPx = SCR_W * SCR_H;
+        for (int px = 0; px < totalPx; ++px) fb[px] = scaledPal[topIdxBuf[px]];
+        return;
+    }
+
+    // Fallback stylized tactical card if loading.pak was not packed yet
+    fillRect(fb, 0, 0, SCR_W, SCR_H, scaleCol15(rgb8(6, 16, 30), fade255));
+    drawRect(fb, 8, 8, SCR_W - 16, SCR_H - 16, scaleCol15(rgb8(76, 198, 240), fade255));
+    drawText(fb, 54, 46, "NAVAL BATTLESHIP 3D", scaleCol15(rgb8(115, 232, 255), fade255), 2);
+    char l1[40], l2[40];
+    std::snprintf(l1, sizeof(l1), "DEPLOYING STAGE %d", targetStage);
+    std::snprintf(l2, sizeof(l2), "THEATER: %s", th.name);
+    drawText(fb, 68, 92, l1, scaleCol15(rgb8(255, 224, 102), fade255), 1);
+    drawText(fb, 46, 108, l2, scaleCol15(rgb8(185, 232, 255), fade255), 1);
+}
+
+static int pickSmartLoadingPair(BiomeRegion reg) {
+    if (gLoadCount == 0) return -1;
+    // 45% chance to showcase the exact biome location intel card if available
+    if (rndInt(100) < 45) {
+        for (uint32_t i = 0; i < gLoadCount; ++i) {
+            if (gLoadTable[i].regionId == (int32_t)reg && (int)i != gLastLoadingPair) {
+                gLastLoadingPair = (int)i;
+                return (int)i;
+            }
+        }
+    }
+    int pick = rndInt((int)gLoadCount);
+    if (gLoadCount > 1 && pick == gLastLoadingPair) {
+        pick = (pick + 1 + rndInt((int)gLoadCount - 1)) % (int)gLoadCount;
+    }
+    gLastLoadingPair = pick;
+    return pick;
+}
+
+static void runLoadingScreen(u16* vramTop, int targetStage, int targetTheater, bool isSkirmish) {
+    // Ensure Menu BGM buffer is cleanly freed before allocating the 48KB loading buffer
+    stopMenuBgm();
+    for (int v = 0; v < 3; ++v) swiWaitForVBlank();
+    tickMenuBgmMem();
+
+    int effTh = (targetTheater >= 0 && targetTheater < MAX_THEATERS)
+                ? targetTheater
+                : G.theaterOrder[(targetStage > 0 ? (targetStage - 1) : 0) % MAX_THEATERS];
+    const TheaterDef& th = THEATERS[effTh];
+
+    uint8_t* topIdxBuf = (gLoadCount > 0) ? (uint8_t*)std::malloc(SCR_W * SCR_H) : nullptr;
+    u16 topPal[256];
+    std::memset(topPal, 0, sizeof(topPal));
+    int botTile[4] = {-1, -1, -1, -1};
+
+    int pairIdx = pickSmartLoadingPair(th.region);
+    bool hasPakArt = loadLoadingPairAssets(pairIdx, topIdxBuf, topPal, botTile);
+
+    playSfxId(SFX_COMMS_MORSE_BRIDGE, 42);
+
+    int frame = 0;
+    int phase = 0; // 0 = fade-in, 1 = loading bar fill, 2 = ready hold / browsing, 3 = fade-out
+    int fadeOutFrame = 0;
+    int readyHold = 0;
+    int lastTopFade = -1;
+    bool browsingTips = false;
+    const int loadFillFrames = 148; // ~2.45s smooth stylized loading transition
+
+    while (1) {
+        scanKeys();
+        u32 kd = keysDown();
+
+        // Allow flipping through all 36 loading cards live with L / R!
+        if (hasPakArt && gLoadCount > 1 && phase < 3 && (kd & (KEY_L | KEY_R))) {
+            int dir = (kd & KEY_R) ? 1 : -1;
+            pairIdx = (pairIdx + dir + (int)gLoadCount) % (int)gLoadCount;
+            gLastLoadingPair = pairIdx;
+            loadLoadingPairAssets(pairIdx, topIdxBuf, topPal, botTile);
+            lastTopFade = -1; // Force immediate top screen redraw
+            browsingTips = true;
+            readyHold = 0;
+            playSynth(fbCrate, sizeof(fbCrate), (dir > 0) ? 13400 : 11600, 56);
+        }
+
+        int fade255 = 255;
+        if (phase == 0) {
+            fade255 = (frame * 255) / 18;
+            if (fade255 >= 255) { fade255 = 255; phase = 1; }
+        } else if (phase == 1) {
+            fade255 = 255;
+            if (frame >= 38 && (kd & (KEY_A | KEY_START | KEY_TOUCH))) {
+                playSynth(fbCrate, sizeof(fbCrate), 14000, 66);
+                phase = 3;
+                fadeOutFrame = 0;
+            } else if (frame >= loadFillFrames) {
+                phase = 2;
+                readyHold = 0;
+            }
+        } else if (phase == 2) {
+            fade255 = 255;
+            readyHold++;
+            if (kd & (KEY_A | KEY_START | KEY_B | KEY_TOUCH)) {
+                playSynth(fbCrate, sizeof(fbCrate), 14000, 66);
+                phase = 3;
+                fadeOutFrame = 0;
+            } else if (!browsingTips && readyHold >= 38) {
+                phase = 3;
+                fadeOutFrame = 0;
+            }
+        } else {
+            fade255 = 255 - (fadeOutFrame * 255) / 14;
+            if (fade255 <= 0) {
+                renderLoadingTopImage(fbTop, topIdxBuf, topPal, 0, targetStage, th);
+                DC_FlushRange(fbTop, sizeof(fbTop));
+                glClearColor(0, 0, 0, 31);
+                glFlush(GL_TRANS_MANUALSORT);
+                swiWaitForVBlank();
+                dmaCopy(fbTop, vramTop, sizeof(fbTop));
+                break;
+            }
+            fadeOutFrame++;
+        }
+
+        bool updateTop = (fade255 != lastTopFade);
+        if (updateTop) {
+            renderLoadingTopImage(fbTop, hasPakArt ? topIdxBuf : nullptr, topPal, fade255, targetStage, th);
+            DC_FlushRange(fbTop, sizeof(fbTop));
+            lastTopFade = fade255;
+        }
+
+        glClearColor(0, 0, 0, 31);
+        glViewport(0, 0, 255, 191);
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+        glOrtho(0.0f, 4.0f, 3.0f, 0.0f, -4.0f, 4.0f);
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+
+        u8 fb = (u8)fade255;
+        auto sc = [&](u8 v) -> u8 { return (u8)(((int)v * fade255) >> 8); };
+
+        if (hasPakArt) {
+            drawIntroBgQuad(botTile[0],   0.0f,   0.0f, 128.0f, 128.0f, 128, 128, fb, 0.20f);
+            drawIntroBgQuad(botTile[1], 128.0f,   0.0f, 128.0f, 128.0f, 128, 128, fb, 0.20f);
+            drawIntroBgQuad(botTile[2],   0.0f, 128.0f, 128.0f,  64.0f, 128,  64, fb, 0.20f);
+            drawIntroBgQuad(botTile[3], 128.0f, 128.0f, 128.0f,  64.0f, 128,  64, fb, 0.20f);
+        } else {
+            hudRect(0.0f, 0.0f, 256.0f, 192.0f, sc(7), sc(18), sc(32), 31, 0, 0.20f);
+            hudBorder(8.0f, 8.0f, 240.0f, 176.0f, sc(80), sc(200), sc(245), 0.40f);
+            hudText(20.0f, 64.0f, "PREPARING NAVAL BATTLEFIELD...", sc(220), sc(242), sc(255), 1.0f, 1.50f);
+            hudRect(8.0f, 151.0f, 240.0f, 34.0f, sc(4), sc(11), sc(20), 31, 1, 0.50f);
+            hudBorder(8.0f, 151.0f, 240.0f, 34.0f, sc(75), sc(190), sc(235), 0.60f);
+        }
+
+        // LIVE 60 FPS STYLIZED LOADING DOCK (y = 152..187)
+        float pctF = (phase >= 2) ? 1.0f : clampf((float)frame / (float)loadFillFrames, 0.0f, 1.0f);
+        // Smooth ease-out curve for authentic loading bar feel
+        float eased = 1.0f - (1.0f - pctF) * (1.0f - pctF) * (1.0f - pctF * 0.4f);
+        if (phase >= 2) eased = 1.0f;
+        int pctInt = (int)(eased * 100.0f + 0.5f);
+        if (pctInt > 100) pctInt = 100;
+
+        char statusLine[56];
+        if (phase >= 2) {
+            std::snprintf(statusLine, sizeof(statusLine), "%s S%d READY - %s",
+                          isSkirmish ? "SKIRMISH" : "STAGE", targetStage, th.name);
+        } else if (pctInt < 28) {
+            std::snprintf(statusLine, sizeof(statusLine), "STG %d: CHARTING %s...", targetStage, th.name);
+        } else if (pctInt < 60) {
+            std::snprintf(statusLine, sizeof(statusLine), "STG %d: DEPLOYING WARSHIPS (%s)...",
+                          targetStage, DIFF_SHORT[(int)gDifficulty & 3]);
+        } else if (pctInt < 88) {
+            std::snprintf(statusLine, sizeof(statusLine), "STG %d: CALIBRATING SONAR & RADAR...", targetStage);
+        } else {
+            std::snprintf(statusLine, sizeof(statusLine), "STG %d: STREAMING 3D OCEAN WORLD...", targetStage);
+        }
+        statusLine[44] = '\0';
+
+        // Animated radar indicator dot on left of status line
+        bool pulseOn = (((frame >> 3) & 1) == 0);
+        hudRect(14.0f, 156.0f, 4.0f, 4.0f,
+                sc(phase >= 2 ? 85 : (pulseOn ? 90 : 40)),
+                sc(phase >= 2 ? 250 : (pulseOn ? 235 : 135)),
+                sc(phase >= 2 ? 175 : (pulseOn ? 255 : 175)), 31, 10, 2.50f);
+        hudText(22.0f, 156.0f, statusLine,
+                sc(phase >= 2 ? 105 : 215), sc(phase >= 2 ? 252 : 240), sc(phase >= 2 ? 190 : 255), 1.0f, 2.75f);
+
+        // Progress bar track + glowing fill + sweeping specular glint
+        const float barX = 14.0f, barY = 165.0f, barW = 202.0f, barH = 8.0f;
+        hudRect(barX, barY, barW, barH, sc(12), sc(26), sc(42), 31, 11, 2.40f);
+        hudBorder(barX, barY, barW, barH, sc(68), sc(168), sc(215), 2.48f);
+        float fillW = eased * (barW - 2.0f);
+        if (fillW >= 1.0f) {
+            hudRect(barX + 1.0f, barY + 1.0f, fillW, barH - 2.0f,
+                    sc(phase >= 2 ? 62 : 48), sc(phase >= 2 ? 235 : 196), sc(phase >= 2 ? 172 : 245), 31, 12, 2.52f);
+            // Bright top highlight strip inside progress bar
+            hudRect(barX + 1.0f, barY + 1.0f, fillW, 2.0f,
+                    sc(175), sc(250), sc(255), 26, 13, 2.56f);
+            // Animated moving specular sheen gliding across the bar
+            float sweepX = barX + 1.0f + wrap01((float)frame * 0.028f) * (fillW + 18.0f) - 18.0f;
+            float s0 = fmaxf(barX + 1.0f, sweepX);
+            float s1 = fminf(barX + 1.0f + fillW, sweepX + 18.0f);
+            if (s1 > s0 + 1.0f) {
+                hudRect(s0, barY + 1.0f, s1 - s0, barH - 2.0f, sc(245), sc(255), sc(255), 18, 14, 2.60f);
+            }
+        }
+
+        char pctTxt[8];
+        std::snprintf(pctTxt, sizeof(pctTxt), "%3d%%", pctInt);
+        hudText(221.0f, 167.0f, pctTxt, sc(255), sc(232), sc(115), 1.0f, 2.75f);
+
+        // Bottom control hint strip inside dock
+        const char* hintStr = browsingTips
+            ? "L/R: BROWSE TIPS   TAP / A: DEPLOY NOW"
+            : (phase >= 2 ? "TAP / A: DEPLOY    L/R: MORE INTEL"
+                          : "L/R: SWITCH TIP    A / TAP: SKIP");
+        hudText(24.0f, 177.0f, hintStr, sc(168), sc(212), sc(238), 1.0f, 2.75f);
+
+        glFlush(GL_TRANS_MANUALSORT);
+        swiWaitForVBlank();
+        if (updateTop) dmaCopy(fbTop, vramTop, sizeof(fbTop));
+        frame++;
+    }
+
+    if (topIdxBuf) {
+        std::free(topIdxBuf);
+        topIdxBuf = nullptr;
+    }
+    glResetTextures();
+}
+
 int main() {
     lcdMainOnBottom();
     videoSetMode(MODE_0_3D);
@@ -6166,6 +6506,7 @@ int main() {
 
     int bgTop = bgInitSub(3, BgType_Bmp16, BgSize_B16_256x256, 0, 0);
     u16* vramTop = bgGetGfxPtr(bgTop);
+    gVramTopPtr = vramTop;
 
     glInit();
     glEnable(GL_TEXTURE_2D | GL_BLEND | GL_ANTIALIAS);
