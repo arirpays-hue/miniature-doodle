@@ -20,7 +20,16 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends python3 python3-pil ffmpeg
 
-      - name: Pack ALL 488 HD Models & ALL 133 Audio Clips into NitroFS
+      - name: Download models_and_audio_v8.zip from Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            -o models_and_audio_v8.zip \
+            "https://github.com/${{ github.repository }}/releases/download/assets-v8/models_and_audio_v8.zip"
+          ls -lh models_and_audio_v8.zip
+
+      - name: Pack ALL HD Models & ALL Audio Clips into NitroFS
         run: |
           python3 pack_assets.py
           ls -lh nitrofiles/
@@ -37,4 +46,3 @@ jobs:
           name: NavalBattleshipDS-ROM
           path: NavalBattleshipDS.nds
           retention-days: 30
-          
