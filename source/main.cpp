@@ -5197,7 +5197,7 @@ static void renderTopMenuScreen() {
     drawText(fbTop, 170, 134, buf, rgb8(95, 245, 185));
     std::snprintf(buf, sizeof(buf), "SAVE  : %s", gFatOk ? "SD OK" : "RAM");
     drawText(fbTop, 170, 145, buf, gFatOk ? rgb8(85, 242, 180) : rgb8(245, 200, 95));
-    drawText(fbTop, 170, 159, "A.R. GRAPHICS", rgb8(115, 175, 210));
+    drawText(fbTop, 174, 159, "A.R. GAMES", rgb8(115, 225, 240));
 
     fillRect(fbTop, 0, 179, SCR_W, 13, rgb8(10, 28, 48));
     fillRect(fbTop, 0, 179, SCR_W, 1, rgb8(48, 120, 170));
@@ -5511,9 +5511,9 @@ static void executePauseAction(int idx) {
 
 
 // =========================================================================
-// AUTHENTIC NINTENDO DS BOOT SPLASH:
-//   TOP SCREEN:    A.R. graphics logo on pure black background
-//   BOTTOM SCREEN: Classic Nintendo DS Health & Safety Warning
+// STUDIO BOOT SPLASH:
+//   TOP SCREEN:    A.R. Games roaring ocean-lion logo
+//   BOTTOM SCREEN: Stylized "All rights reserved. A.R. Games" + Ocean Waves audio
 // =========================================================================
 static void decodeSplashRle(const uint8_t* rle, int rleLen, uint8_t* dst, int dstCap) {
     int out = 0;
@@ -5606,6 +5606,40 @@ static void runBootSplash(u16* vramTop) {
     tileId[2] = uploadSplashWarnTile(SPLASH_WARN_TILE2_RLE, (int)sizeof(SPLASH_WARN_TILE2_RLE), 128,  64, TEXTURE_SIZE_128, TEXTURE_SIZE_64);
     tileId[3] = uploadSplashWarnTile(SPLASH_WARN_TILE3_RLE, (int)sizeof(SPLASH_WARN_TILE3_RLE), 128,  64, TEXTURE_SIZE_128, TEXTURE_SIZE_64);
 
+    // Stream sea-waves background audio for the boot splash screen (freed cleanly before Main Menu!)
+    int8_t* splashAudioBuf = nullptr;
+    int splashAudioCh = -1;
+    if (gAudioOn && gSfxFile) {
+        SfxId sfxId = SFX_NONE;
+        if ((uint32_t)SFX_SPLASH_SEA_WAVES < gSfxCount && gSfxTable[SFX_SPLASH_SEA_WAVES].flags && gSfxTable[SFX_SPLASH_SEA_WAVES].len >= 64) {
+            sfxId = SFX_SPLASH_SEA_WAVES;
+        } else if ((uint32_t)SFX_AMB_OCEAN_CALM < gSfxCount && gSfxTable[SFX_AMB_OCEAN_CALM].flags && gSfxTable[SFX_AMB_OCEAN_CALM].len >= 64) {
+            sfxId = SFX_AMB_OCEAN_CALM;
+        }
+        if (sfxId != SFX_NONE) {
+            const SfxPakEntry& e = gSfxTable[sfxId];
+            uint32_t want = e.len & ~3u;
+            if (want > 1048576u) want = 1048576u;
+            while (want >= 65536u && !splashAudioBuf) {
+                splashAudioBuf = (int8_t*)std::malloc(want);
+                if (!splashAudioBuf) want = (want * 3u / 4u) & ~3u;
+            }
+            if (splashAudioBuf) {
+                std::fseek(gSfxFile, (long)e.offset, SEEK_SET);
+                uint32_t got = (uint32_t)std::fread(splashAudioBuf, 1, want, gSfxFile);
+                got &= ~3u;
+                if (got >= 64) {
+                    DC_FlushRange(splashAudioBuf, got);
+                    uint16_t rate = (e.rate > 0) ? e.rate : 11025;
+                    splashAudioCh = soundPlaySample(splashAudioBuf, SoundFormat_8Bit, got, rate, 102, 64, true, 0);
+                } else {
+                    std::free(splashAudioBuf);
+                    splashAudioBuf = nullptr;
+                }
+            }
+        }
+    }
+
     int frame = 0;
     int phase = 0; // 0 = fade-in, 1 = waiting for touch/button, 2 = fade-out
     int fadeOutFrame = 0;
@@ -5661,21 +5695,32 @@ static void runBootSplash(u16* vramTop) {
         drawSplashQuad2D(tileId[2],   0.0f, 128.0f, 128.0f,  64.0f, 128,  64, fb);
         drawSplashQuad2D(tileId[3], 128.0f, 128.0f, 128.0f,  64.0f, 128,  64, fb);
 
-        // Authentic Nintendo DS pulsing prompt on "Touch the Touch Screen to continue."
+        // Pulsing prompt strictly over "Touch the Touch Screen to continue." (preserves ornamental border!)
         if (phase == 1) {
             float pulse = 0.5f - 0.5f * fastCos((float)(frame - 34) * 0.075f);
             int maskA = (int)(pulse * 22.0f);
             if (maskA > 0) {
-                hudRect(16.0f, 165.0f, 224.0f, 22.0f, 0, 0, 0, maskA, 25, 2.5f);
+                hudRect(24.0f, 164.0f, 208.0f, 16.0f, 0, 0, 0, maskA, 25, 2.5f);
             }
         } else if (phase == 0) {
-            hudRect(16.0f, 165.0f, 224.0f, 22.0f, 0, 0, 0, 31, 25, 2.5f);
+            hudRect(24.0f, 164.0f, 208.0f, 16.0f, 0, 0, 0, 31, 25, 2.5f);
         }
 
         glFlush(GL_TRANS_MANUALSORT);
         swiWaitForVBlank();
         if (updateTop) dmaCopy(fbTop, vramTop, sizeof(fbTop));
         frame++;
+    }
+
+    // Stop splash sea-waves cleanly and wait 3 VBlanks so ARM7 finishes DMA before freeing RAM
+    if (splashAudioCh >= 0) {
+        soundKill(splashAudioCh);
+        splashAudioCh = -1;
+        for (int v = 0; v < 3; ++v) swiWaitForVBlank();
+    }
+    if (splashAudioBuf) {
+        std::free(splashAudioBuf);
+        splashAudioBuf = nullptr;
     }
     glResetTextures();
 }
