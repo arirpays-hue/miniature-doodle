@@ -8,6 +8,7 @@
 #include <cstring>
 #include "asset_ids.h"
 #include "splash_screens.h"
+#include "intro_story.h"
 
 static constexpr int SCR_W = 256;
 static constexpr int SCR_H = 192;
@@ -655,6 +656,7 @@ static int      gMenuBgmCh = -1;
 static int      gMenuBgmFreeDelay = 0;
 static bool gInMenuMode = true;
 static bool gSkirmishRun = false;
+static bool gWantReplayIntro = false;
 
 static void buildFallbackSfx() {
     uint32_t nr = 0xA51F3391u;
@@ -4909,30 +4911,34 @@ static void renderMenuOverlay3D() {
 
     if (M.page == MP_OPTIONS) {
         hudText(6.0f, 6.0f, "OPTIONS + SETTINGS", 195, 165, 255, 1.0f, 2.95f);
-        const char* optNames[4] = {
+        const char* optNames[5] = {
             "AUDIO + RADIO COMMS",
             "DEFAULT CAMERA VIEW",
             "MISSILE FOLLOW-CAM",
-            "SAVE PROGRESS NOW"
+            "SAVE PROGRESS NOW",
+            "REPLAY INTRO STORY"
         };
-        const char* optVals[4] = {
+        const char* optVals[5] = {
             gAudioOn ? "ON" : "OFF",
             gPref25D ? "2.5D DEPTH" : "TOP-DOWN",
             gPrefFollowCam ? "ON (RARE)" : "OFF",
-            (M.saveFlashFrames > 0) ? "SAVED!" : (gFatOk ? "SD READY" : "RAM ONLY")
+            (M.saveFlashFrames > 0) ? "SAVED!" : (gFatOk ? "SD READY" : "RAM ONLY"),
+            "WATCH >"
         };
-        const bool optHi[4] = { gAudioOn, gPref25D, gPrefFollowCam, gFatOk || (M.saveFlashFrames > 0) };
+        const bool optHi[5] = { gAudioOn, gPref25D, gPrefFollowCam, gFatOk || (M.saveFlashFrames > 0), true };
 
-        for (int i = 0; i < 4; ++i) {
-            float by = 28.0f + i * 33.0f;
+        for (int i = 0; i < 5; ++i) {
+            float by = 24.0f + i * 29.0f;
             bool sel = (M.sel == i);
-            hudRect(14.0f, by, 228.0f, 26.0f, sel ? 18 : 8, sel ? 50 : 22, sel ? 78 : 38, sel ? 29 : 25, 21 + (i & 1), 2.70f);
-            hudBorder(14.0f, by, 228.0f, 26.0f, sel ? 110 : 44, sel ? 225 : 96, sel ? 255 : 138, 2.75f);
-            hudText(22.0f, by + 10.0f, optNames[i], 230, 242, 255, 1.0f, 2.95f);
+            hudRect(14.0f, by, 228.0f, 24.0f, sel ? 18 : 8, sel ? 50 : 22, sel ? 78 : 38, sel ? 29 : 25, 21 + (i & 1), 2.70f);
+            hudBorder(14.0f, by, 228.0f, 24.0f, sel ? 110 : 44, sel ? 225 : 96, sel ? 255 : 138, 2.75f);
+            hudText(22.0f, by + 9.0f, optNames[i], 230, 242, 255, 1.0f, 2.95f);
 
             int vLen = (int)std::strlen(optVals[i]);
-            hudText(234.0f - (float)(vLen * 4), by + 10.0f, optVals[i],
-                    optHi[i] ? 85 : 240, optHi[i] ? 245 : 115, optHi[i] ? 185 : 120, 1.0f, 2.95f);
+            hudText(234.0f - (float)(vLen * 4), by + 9.0f, optVals[i],
+                    optHi[i] ? (i == 4 ? 255 : 85) : 240,
+                    optHi[i] ? (i == 4 ? 210 : 245) : 115,
+                    optHi[i] ? (i == 4 ? 95 : 185) : 120, 1.0f, 2.95f);
         }
         hudText(18.0f, 180.0f, "TAP SETTING OR PRESS A TO TOGGLE", 175, 220, 245, 1.0f, 2.95f);
         return;
@@ -5285,6 +5291,8 @@ static void handleMenuAction(int itemIdx) {
         } else if (itemIdx == 3) {
             writeAllSaveSlots(gAudioOn);
             M.saveFlashFrames = 90;
+        } else if (itemIdx == 4) {
+            gWantReplayIntro = true;
         }
     }
 }
@@ -5474,13 +5482,13 @@ static void stepMenuFrame(u32 kd, bool newTouch, int tx, int ty) {
             }
         }
     } else if (M.page == MP_OPTIONS) {
-        if (kd & KEY_UP)   { M.sel = (M.sel + 3) % 4; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
-        if (kd & KEY_DOWN) { M.sel = (M.sel + 1) % 4; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
+        if (kd & KEY_UP)   { M.sel = (M.sel + 4) % 5; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
+        if (kd & KEY_DOWN) { M.sel = (M.sel + 1) % 5; playSynth(fbCrate, sizeof(fbCrate), 12200, 48); }
         if (kd & (KEY_A | KEY_LEFT | KEY_RIGHT)) handleMenuAction(M.sel);
         if (newTouch && tx >= 14 && tx <= 242) {
-            for (int i = 0; i < 4; ++i) {
-                int by = 28 + i * 33;
-                if (ty >= by && ty <= by + 26) {
+            for (int i = 0; i < 5; ++i) {
+                int by = 24 + i * 29;
+                if (ty >= by && ty <= by + 24) {
                     M.sel = i;
                     handleMenuAction(i);
                     break;
@@ -5725,6 +5733,426 @@ static void runBootSplash(u16* vramTop) {
     glResetTextures();
 }
 
+
+// =========================================================================
+// DARK WITCHER-3 STYLE MOTION-COMIC INTRO STORY SLIDESHOW (ENGLISH)
+//   TOP SCREEN:    Dark parchment-ink chapter typography + drifting embers
+//   BOTTOM SCREEN: Painted ink-wash scenes + 60 FPS partially moving cutouts
+// =========================================================================
+static void renderIntroTopPlate(u16* fb, int slideIdx, int fade255, int frame) {
+    if (fade255 <= 0) {
+        fillRect(fb, 0, 0, SCR_W, SCR_H, col15(0, 0, 0));
+        return;
+    }
+    const IntroSlideDesc& sl = INTRO_SLIDES[slideIdx];
+    u16 scaledPal[256];
+    for (int i = 0; i < 256; ++i) scaledPal[i] = scaleCol15(sl.topPal[i], fade255);
+
+    int px = 0;
+    const int totalPx = SCR_W * SCR_H;
+    for (int i = 0; i + 1 < sl.topRleLen && px < totalPx; i += 2) {
+        int cnt = sl.topRle[i];
+        uint8_t val = sl.topRle[i + 1];
+        u16 col = scaledPal[val];
+        while (cnt-- > 0 && px < totalPx) fb[px++] = col;
+    }
+    while (px < totalPx) fb[px++] = scaledPal[0];
+
+    // Subtle floating Witcher-3 glowing amber/crimson embers drifting up the side margins
+    if (fade255 > 40) {
+        u16 emHi = scaleCol15(slideIdx == 1 ? rgb8(255, 118, 86) : rgb8(255, 198, 92), fade255);
+        u16 emLo = scaleCol15(slideIdx == 1 ? rgb8(185, 52, 42)  : rgb8(195, 96, 36), fade255);
+        for (int e = 0; e < 12; ++e) {
+            int sideX = (e & 1) ? (234 + ((e * 7) % 16)) : (6 + ((e * 9) % 16));
+            int ex = sideX + (int)(fastSin((float)frame * 0.045f + (float)e * 1.3f) * 3.0f);
+            int ey = 186 - (((frame * (2 + (e & 1)) / 2) + e * 29) % 178);
+            putPxA(fb, ex, ey, emHi, 24);
+            putPxA(fb, ex, ey + 1, emLo, 14);
+        }
+    }
+}
+
+static int uploadIntroBgTile(const uint8_t* rle, int rleLen, const u16* pal, int w, int h, int szX, int szY) {
+    int sz = w * h;
+    decodeSplashRle(rle, rleLen, gTexStage, sz);
+    std::memcpy(gPalStage, pal, 256 * sizeof(u16));
+    DC_FlushRange(gTexStage, (u32)sz);
+    DC_FlushRange(gPalStage, 256 * sizeof(u16));
+    int tid = -1;
+    glGenTextures(1, &tid);
+    if (tid >= 0) {
+        glBindTexture(0, tid);
+        glTexImage2D(0, 0, GL_RGB256, szX, szY, 0, TEXGEN_TEXCOORD, gTexStage);
+        glColorTableEXT(0, 0, 256, 0, 0, gPalStage);
+    }
+    return tid;
+}
+
+static int uploadIntroCutout(const IntroCutoutDesc& d) {
+    int sz = d.w * d.h;
+    decodeSplashRle(d.rle, d.rleLen, gTexStage, sz);
+    std::memcpy(gPalStage, d.pal, 32 * sizeof(u16));
+    DC_FlushRange(gTexStage, (u32)sz);
+    DC_FlushRange(gPalStage, 32 * sizeof(u16));
+    int tid = -1;
+    glGenTextures(1, &tid);
+    if (tid >= 0) {
+        glBindTexture(0, tid);
+        glTexImage2D(0, 0, GL_RGB32_A3, d.szX, d.szY, 0, TEXGEN_TEXCOORD, gTexStage);
+        glColorTableEXT(0, 0, 32, 0, 0, gPalStage);
+    }
+    return tid;
+}
+
+static void drawIntroBgQuad(int tid, float px, float py, float pw, float ph, int tw, int th, u8 fade, float z) {
+    if (tid < 0) return;
+    glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0));
+    glBindTexture(0, tid);
+    glColor3b(fade, fade, fade);
+    v16 x0 = floattov16(px * (1.0f / 64.0f));
+    v16 y0 = floattov16(py * (1.0f / 64.0f));
+    v16 x1 = floattov16((px + pw) * (1.0f / 64.0f));
+    v16 y1 = floattov16((py + ph) * (1.0f / 64.0f));
+    v16 vz = floattov16(z);
+    t16 u1 = inttot16(tw);
+    t16 v1 = inttot16(th);
+    glBegin(GL_QUADS);
+    glTexCoord2t16(0,  0);  glVertex3v16(x0, y0, vz);
+    glTexCoord2t16(u1, 0);  glVertex3v16(x1, y0, vz);
+    glTexCoord2t16(u1, v1); glVertex3v16(x1, y1, vz);
+    glTexCoord2t16(0,  v1); glVertex3v16(x0, y1, vz);
+    glEnd();
+}
+
+static void drawIntroCutout2D(int tid, int tw, int th,
+                              float cx, float cy, float pw, float ph, float rotDeg,
+                              u8 r, u8 g, u8 b, int alpha, int pid, float z, bool flipX = false) {
+    if (tid < 0 || alpha <= 0) return;
+    glPolyFmt(POLY_ALPHA(alpha) | POLY_CULL_NONE | POLY_ID(pid));
+    glBindTexture(0, tid);
+    glColor3b(r, g, b);
+    t16 u0 = 0, v0 = 0;
+    t16 u1 = inttot16(tw), v1 = inttot16(th);
+    if (flipX) { t16 tmp = u0; u0 = u1; u1 = tmp; }
+    v16 hw = floattov16(pw * (0.5f / 64.0f));
+    v16 hh = floattov16(ph * (0.5f / 64.0f));
+    glPushMatrix();
+    glTranslatef(cx * (1.0f / 64.0f), cy * (1.0f / 64.0f), z);
+    if (rotDeg != 0.0f) glRotatef(rotDeg, 0.0f, 0.0f, 1.0f);
+    glBegin(GL_QUADS);
+    glTexCoord2t16(u0, v0); glVertex3v16(-hw, -hh, 0);
+    glTexCoord2t16(u1, v0); glVertex3v16( hw, -hh, 0);
+    glTexCoord2t16(u1, v1); glVertex3v16( hw,  hh, 0);
+    glTexCoord2t16(u0, v1); glVertex3v16(-hw,  hh, 0);
+    glEnd();
+    glPopMatrix(1);
+}
+
+static void runIntroStory(u16* vramTop) {
+    // Stream dark atmospheric ocean/abyss ambience during the Witcher-3 storybook intro
+    int8_t* introAmbBuf = nullptr;
+    int introAmbCh = -1;
+    if (gAudioOn && gSfxFile) {
+        SfxId ambId = SFX_NONE;
+        if ((uint32_t)SFX_AMB_ABYSS_DEEP < gSfxCount && gSfxTable[SFX_AMB_ABYSS_DEEP].flags && gSfxTable[SFX_AMB_ABYSS_DEEP].len >= 64) {
+            ambId = SFX_AMB_ABYSS_DEEP;
+        } else if ((uint32_t)SFX_AMB_STORM_RAIN < gSfxCount && gSfxTable[SFX_AMB_STORM_RAIN].flags && gSfxTable[SFX_AMB_STORM_RAIN].len >= 64) {
+            ambId = SFX_AMB_STORM_RAIN;
+        } else if ((uint32_t)SFX_AMB_NIGHT_SEA < gSfxCount && gSfxTable[SFX_AMB_NIGHT_SEA].flags && gSfxTable[SFX_AMB_NIGHT_SEA].len >= 64) {
+            ambId = SFX_AMB_NIGHT_SEA;
+        }
+        if (ambId != SFX_NONE) {
+            const SfxPakEntry& e = gSfxTable[ambId];
+            uint32_t want = e.len & ~3u;
+            if (want > 96000u) want = 96000u;
+            introAmbBuf = (int8_t*)std::malloc(want);
+            if (introAmbBuf) {
+                std::fseek(gSfxFile, (long)e.offset, SEEK_SET);
+                uint32_t got = (uint32_t)std::fread(introAmbBuf, 1, want, gSfxFile);
+                got &= ~3u;
+                if (got >= 64) {
+                    DC_FlushRange(introAmbBuf, got);
+                    uint16_t rate = (e.rate > 0) ? e.rate : 11025;
+                    introAmbCh = soundPlaySample(introAmbBuf, SoundFormat_8Bit, got, rate, 68, 64, true, 0);
+                } else {
+                    std::free(introAmbBuf);
+                    introAmbBuf = nullptr;
+                }
+            }
+        }
+    }
+
+    static const SfxId SLIDE_SFX[INTRO_SLIDE_COUNT] = {
+        SFX_ENV_SHIP_FOGHORN,
+        SFX_ENV_UNDERWATER_SONAR_ECHO,
+        SFX_ENV_DISTANT_ARTILLERY_RUMBLE
+    };
+
+    bool skippedAll = false;
+    for (int slideIdx = 0; slideIdx < INTRO_SLIDE_COUNT && !skippedAll; ++slideIdx) {
+        glResetTextures();
+        int cutId[ICUT_COUNT];
+        for (int c = 0; c < ICUT_COUNT; ++c) cutId[c] = uploadIntroCutout(INTRO_CUTOUTS[c]);
+
+        const IntroSlideDesc& sl = INTRO_SLIDES[slideIdx];
+        int bgTile[4];
+        bgTile[0] = uploadIntroBgTile(sl.botRle[0], sl.botRleLen[0], sl.botPal, 128, 128, TEXTURE_SIZE_128, TEXTURE_SIZE_128);
+        bgTile[1] = uploadIntroBgTile(sl.botRle[1], sl.botRleLen[1], sl.botPal, 128, 128, TEXTURE_SIZE_128, TEXTURE_SIZE_128);
+        bgTile[2] = uploadIntroBgTile(sl.botRle[2], sl.botRleLen[2], sl.botPal, 128,  64, TEXTURE_SIZE_128, TEXTURE_SIZE_64);
+        bgTile[3] = uploadIntroBgTile(sl.botRle[3], sl.botRleLen[3], sl.botPal, 128,  64, TEXTURE_SIZE_128, TEXTURE_SIZE_64);
+
+        playSfxId(SLIDE_SFX[slideIdx], 84);
+
+        int frame = 0;
+        int phase = 0; // 0 = fade-in, 1 = active motion-comic, 2 = fade-out
+        int fadeOutFrame = 0;
+        const int autoHoldFrames = 470; // ~7.8s per slide (or instant tap/A to advance)
+
+        while (1) {
+            scanKeys();
+            u32 kd = keysDown();
+
+            int fade255 = 255;
+            if (phase == 0) {
+                fade255 = (frame * 255) / 28;
+                if (fade255 >= 255) { fade255 = 255; phase = 1; }
+                if (frame >= 10 && (kd & (KEY_B | KEY_START))) {
+                    skippedAll = true;
+                    phase = 2;
+                    fadeOutFrame = 0;
+                }
+            } else if (phase == 1) {
+                fade255 = 255;
+                if (kd & (KEY_B | KEY_START)) {
+                    skippedAll = true;
+                    phase = 2;
+                    fadeOutFrame = 0;
+                } else if ((frame >= 40 && (kd & (KEY_TOUCH | KEY_A | KEY_RIGHT))) || frame >= autoHoldFrames) {
+                    if (kd & (KEY_TOUCH | KEY_A | KEY_RIGHT)) playSynth(fbCrate, sizeof(fbCrate), 12400, 62);
+                    phase = 2;
+                    fadeOutFrame = 0;
+                }
+            } else {
+                int fadeDur = skippedAll ? 14 : 22;
+                fade255 = 255 - (fadeOutFrame * 255) / fadeDur;
+                if (fade255 <= 0) {
+                    renderIntroTopPlate(fbTop, slideIdx, 0, frame);
+                    DC_FlushRange(fbTop, sizeof(fbTop));
+                    glClearColor(0, 0, 0, 31);
+                    glFlush(GL_TRANS_MANUALSORT);
+                    swiWaitForVBlank();
+                    dmaCopy(fbTop, vramTop, sizeof(fbTop));
+                    break;
+                }
+                fadeOutFrame++;
+            }
+
+            bool doTop = (phase != 1) || ((frame & 1) == 0);
+            if (doTop) {
+                renderIntroTopPlate(fbTop, slideIdx, fade255, frame);
+                DC_FlushRange(fbTop, sizeof(fbTop));
+            }
+
+            // Bottom Screen: Witcher-3 Dark Motion-Comic 2.5D Parallax Canvas @ 60 FPS!
+            glClearColor(0, 0, 0, 31);
+            glViewport(0, 0, 255, 191);
+            glMatrixMode(GL_PROJECTION);
+            glLoadIdentity();
+            glOrtho(0.0f, 4.0f, 3.0f, 0.0f, -4.0f, 4.0f);
+            glMatrixMode(GL_MODELVIEW);
+            glLoadIdentity();
+
+            float tSec = (float)frame * (1.0f / 60.0f);
+            float tNorm = clampf(tSec / 7.8f, 0.0f, 1.0f);
+            u8 fCol = (u8)fade255;
+            auto scCol = [&](u8 v) -> u8 { return (u8)(((int)v * fade255) >> 8); };
+
+            // Subtle Ken Burns push-in & pan on the painted dark ink-wash background
+            float kbScale = 1.00f + tNorm * 0.085f;
+            float kbPanX  = (slideIdx == 0) ? (tNorm * 8.0f - 4.0f) : ((slideIdx == 1) ? (-tNorm * 6.0f + 3.0f) : (-tNorm * 9.0f + 4.0f));
+            float kbPanY  = (slideIdx == 2) ? (-tNorm * 4.0f + 2.0f) : (fastSin(tSec * 0.45f) * 1.5f);
+            float bgW1 = 128.0f * kbScale;
+            float bgH1 = 128.0f * kbScale;
+            float bgH2 =  64.0f * kbScale;
+            float bgX0 = 128.0f - bgW1 + kbPanX;
+            float bgY0 =  96.0f - 96.0f * kbScale + kbPanY;
+
+            drawIntroBgQuad(bgTile[0], bgX0,        bgY0,        bgW1, bgH1, 128, 128, fCol, 0.20f);
+            drawIntroBgQuad(bgTile[1], bgX0 + bgW1, bgY0,        bgW1, bgH1, 128, 128, fCol, 0.20f);
+            drawIntroBgQuad(bgTile[2], bgX0,        bgY0 + bgH1, bgW1, bgH2, 128,  64, fCol, 0.20f);
+            drawIntroBgQuad(bgTile[3], bgX0 + bgW1, bgY0 + bgH1, bgW1, bgH2, 128,  64, fCol, 0.20f);
+
+            // PARTIALLY MOVING PARALLAX OBJECTS (Witcher 3 Storybook Cutscene Style!)
+            if (slideIdx == 0) {
+                // 1. Drifting dark storm clouds across the blood-amber moon
+                drawIntroCutout2D(cutId[ICUT_CLOUD], 64, 32, 210.0f - tSec * 7.2f, 44.0f, 118.0f, 52.0f, 0.0f,
+                                  scCol(230), scCol(185), scCol(155), 21, 1, 0.55f);
+                drawIntroCutout2D(cutId[ICUT_CLOUD], 64, 32,  58.0f + tSec * 5.4f, 62.0f, 112.0f, 48.0f, 0.0f,
+                                  scCol(205), scCol(168), scCol(150), 19, 2, 0.60f, true);
+
+                // 2. Dark seabird/raven silhouettes gliding slowly across the upper sky
+                for (int r = 0; r < 3; ++r) {
+                    float rx = 258.0f - tSec * (16.5f + r * 3.8f) + r * 36.0f;
+                    float ry = 34.0f + r * 11.0f + fastSin(tSec * 2.4f + r * 1.9f) * 3.2f;
+                    float flap = 0.72f + 0.28f * fastSin(tSec * 6.8f + r * 2.1f);
+                    drawIntroCutout2D(cutId[ICUT_RAVEN], 32, 32, rx, ry, 20.0f - r * 3.0f, (18.0f - r * 2.5f) * flap,
+                                      -6.0f + r * 3.0f, fCol, fCol, fCol, 28, 3 + r, 0.85f);
+                }
+
+                // 3. Phantom enemy armada silhouettes creeping slowly along the misty horizon
+                drawIntroCutout2D(cutId[ICUT_ARMADA], 64, 32, 212.0f - tSec * 5.8f, 108.0f + fastSin(tSec * 1.6f) * 1.1f,
+                                  74.0f, 34.0f, fastSin(tSec * 1.3f) * 1.0f, scCol(235), scCol(190), scCol(175), 27, 6, 1.15f, true);
+                drawIntroCutout2D(cutId[ICUT_ARMADA], 64, 32, 162.0f - tSec * 4.2f, 106.0f + fastSin(tSec * 1.4f + 1.2f) * 0.9f,
+                                  54.0f, 25.0f, 0.0f, scCol(190), scCol(150), scCol(145), 22, 7, 1.10f, true);
+
+                // 4. Foreground dark dreadnought prow creeping steadily from left with slow swell pitch
+                float shipX = 48.0f + tNorm * 54.0f;
+                float shipY = 136.0f + fastSin(tSec * 1.7f) * 2.2f;
+                float shipSc = 1.0f + tNorm * 0.14f;
+                drawIntroCutout2D(cutId[ICUT_SHIP_PROW], 64, 32, shipX, shipY, 126.0f * shipSc, 60.0f * shipSc,
+                                  fastSin(tSec * 1.35f) * 2.1f, fCol, fCol, fCol, 31, 8, 1.55f);
+
+                // 5. Rolling dark foreground wave crests
+                for (int w = 0; w < 3; ++w) {
+                    float wx = -20.0f + wrap01(tSec * 0.06f + w * 0.34f) * 300.0f;
+                    drawIntroCutout2D(cutId[ICUT_WAVE], 64, 32, wx, 168.0f + (w & 1) * 5.0f, 140.0f, 44.0f, 0.0f,
+                                      scCol(235), scCol(200), scCol(175), 27, 9 + w, 1.95f, (w & 1) != 0);
+                }
+
+                // 6. Pale drifting amber ash motes
+                for (int e = 0; e < 8; ++e) {
+                    float ex = wrap01(0.12f * e + tSec * (0.045f + (e & 3) * 0.012f)) * 256.0f;
+                    float ey = 176.0f - wrap01(0.17f * e + tSec * (0.07f + (e & 1) * 0.03f)) * 155.0f;
+                    drawIntroCutout2D(cutId[ICUT_EMBER], 16, 16, ex, ey, 7.0f + (e & 3), 7.0f + (e & 3), 0.0f,
+                                      scCol(255), scCol(186), scCol(102), 20, 13 + (e & 3), 2.30f);
+                }
+            } else if (slideIdx == 1) {
+                // 1. Rotating & pulsing crimson tactical sonar/radar ring over the dark sea
+                float rPulse = 1.0f + 0.08f * fastSin(tSec * 2.8f);
+                drawIntroCutout2D(cutId[ICUT_RADAR], 64, 64, 134.0f, 114.0f, 136.0f * rPulse, 136.0f * rPulse,
+                                  tSec * 42.0f, scCol(255), scCol(125), scCol(110), 17, 1, 0.55f);
+
+                // 2. Heavy storm clouds rolling across the crimson sky
+                drawIntroCutout2D(cutId[ICUT_CLOUD], 64, 32, 60.0f + tSec * 9.0f, 46.0f, 128.0f, 54.0f, 0.0f,
+                                  scCol(220), scCol(145), scCol(148), 22, 2, 0.75f);
+                drawIntroCutout2D(cutId[ICUT_CLOUD], 64, 32, 214.0f - tSec * 8.0f, 56.0f, 124.0f, 52.0f, 0.0f,
+                                  scCol(195), scCol(135), scCol(145), 20, 3, 0.80f, true);
+
+                // 3. Allied warship & escort steaming steadily through the storm
+                drawIntroCutout2D(cutId[ICUT_ARMADA], 64, 32, 166.0f + tSec * 5.2f, 108.0f + fastSin(tSec * 2.1f) * 1.4f,
+                                  68.0f, 32.0f, fastSin(tSec * 1.8f) * 1.5f, scCol(215), scCol(220), scCol(240), 26, 4, 1.15f);
+                drawIntroCutout2D(cutId[ICUT_SHIP_PROW], 64, 32, 56.0f + tSec * 9.5f, 128.0f + fastSin(tSec * 2.0f + 0.8f) * 2.3f,
+                                  112.0f, 54.0f, fastSin(tSec * 1.7f) * 2.4f, scCol(235), scCol(225), scCol(235), 31, 5, 1.45f);
+
+                // 4. Two dark stealth fighter jets banking swiftly across the storm clouds
+                float jt = wrap01(tSec * 0.24f);
+                float jx = -36.0f + jt * 336.0f;
+                float jy =  82.0f - jt * 56.0f;
+                drawIntroCutout2D(cutId[ICUT_JET], 64, 32, jx, jy, 64.0f, 30.0f, -12.0f, fCol, fCol, fCol, 30, 6, 1.65f);
+                drawIntroCutout2D(cutId[ICUT_JET], 64, 32, jx - 42.0f, jy + 16.0f, 52.0f, 24.0f, -12.0f,
+                                  scCol(225), scCol(210), scCol(220), 27, 7, 1.60f);
+
+                // 5. Two spiked iron sea mines bobbing ominously in the foreground water
+                float mGlow = 0.72f + 0.28f * fastSin(tSec * 6.5f);
+                drawIntroCutout2D(cutId[ICUT_MINE], 32, 32, 42.0f + tNorm * 10.0f, 152.0f + fastSin(tSec * 2.2f) * 4.5f,
+                                  36.0f, 36.0f, fastSin(tSec * 1.2f) * 8.0f,
+                                  scCol((u8)(255 * mGlow)), scCol(210), scCol(210), 31, 8, 1.90f);
+                drawIntroCutout2D(cutId[ICUT_MINE], 32, 32, 214.0f - tNorm * 12.0f, 148.0f + fastSin(tSec * 2.0f + 2.2f) * 4.0f,
+                                  30.0f, 30.0f, -fastSin(tSec * 1.1f) * 7.0f,
+                                  scCol((u8)(255 * mGlow)), scCol(210), scCol(210), 30, 9, 1.85f);
+
+                // 6. Dark foreground waves + brief distant storm lightning flash
+                for (int w = 0; w < 3; ++w) {
+                    float wx = -20.0f + wrap01(tSec * 0.08f + w * 0.33f) * 300.0f;
+                    drawIntroCutout2D(cutId[ICUT_WAVE], 64, 32, wx, 171.0f + (w & 1) * 4.0f, 138.0f, 42.0f, 0.0f,
+                                      scCol(205), scCol(165), scCol(178), 26, 10 + w, 2.05f, (w & 1) != 0);
+                }
+                if ((frame >= 155 && frame <= 162) || (frame >= 330 && frame <= 335)) {
+                    hudRect(0.0f, 14.0f, 256.0f, 164.0f, scCol(235), scCol(195), scCol(205), 11, 15, 2.40f);
+                }
+            } else {
+                // Slide 2: LINE OF FIRE — Apocalyptic Witcher-3 battle tableau with slow-motion missile!
+                // 1. Billowing dark ink smoke pillars rising from the burning horizon
+                for (int s = 0; s < 3; ++s) {
+                    float st = wrap01(tSec * 0.14f + s * 0.33f);
+                    float sx = 184.0f - st * 18.0f + fastSin(tSec + s) * 4.0f;
+                    float sy = 110.0f - st * 78.0f;
+                    float sc = 0.65f + st * 0.95f;
+                    int sa = (int)((1.0f - st * 0.72f) * 23.0f);
+                    drawIntroCutout2D(cutId[ICUT_CLOUD], 64, 32, sx, sy, 98.0f * sc, 52.0f * sc, 0.0f,
+                                      scCol(195), scCol(125), scCol(85), sa, 1 + s, 0.60f, (s & 1) != 0);
+                }
+
+                // 2. Shattered enemy battleship slowly tilting & sinking on the right horizon
+                float sinkDeg = 4.0f + tNorm * 19.0f;
+                float sinkY   = 112.0f + tNorm * 14.0f;
+                drawIntroCutout2D(cutId[ICUT_ARMADA], 64, 32, 186.0f, sinkY, 108.0f, 52.0f, sinkDeg,
+                                  scCol(255), scCol(175), scCol(125), 30, 5, 1.05f, true);
+
+                // 3. Dramatic foreground cruise missile gliding in Witcher-3 bullet-time parallax!
+                float mx = 22.0f + tNorm * 124.0f;
+                float my = 52.0f + tNorm * 46.0f + fastSin(tSec * 22.0f) * 0.55f;
+                float mSc = 1.04f + tNorm * 0.24f;
+                // Smoke trail puffs left behind the missile tail
+                for (int tp = 0; tp < 3; ++tp) {
+                    float off = 36.0f + tp * 26.0f;
+                    drawIntroCutout2D(cutId[ICUT_CLOUD], 64, 32, mx - off * 0.93f, my - off * 0.35f,
+                                      44.0f + tp * 14.0f, 24.0f + tp * 7.0f, 18.0f,
+                                      scCol(235), scCol(155), scCol(95), 18 - tp * 4, 6 + tp, 1.40f);
+                }
+                drawIntroCutout2D(cutId[ICUT_MISSILE], 64, 32, mx, my, 122.0f * mSc, 58.0f * mSc, 20.0f,
+                                  fCol, fCol, fCol, 31, 9, 1.65f);
+
+                // 4. Churning foreground waves lit by molten amber firelight
+                for (int w = 0; w < 3; ++w) {
+                    float wx = -20.0f + wrap01(tSec * 0.09f + w * 0.33f) * 300.0f;
+                    drawIntroCutout2D(cutId[ICUT_WAVE], 64, 32, wx, 170.0f + (w & 1) * 4.0f, 142.0f, 44.0f, 0.0f,
+                                      scCol(255), scCol(178), scCol(120), 28, 10 + w, 1.95f, (w & 1) != 0);
+                }
+
+                // 5. Swirling molten ember sparks drifting diagonally across the entire frame
+                for (int e = 0; e < 12; ++e) {
+                    float ex = wrap01(0.09f * e + tSec * (0.08f + (e & 3) * 0.02f)) * 256.0f;
+                    float ey = 182.0f - wrap01(0.13f * e + tSec * (0.11f + (e & 1) * 0.04f)) * 168.0f;
+                    float esz = 7.0f + (float)(e & 3) * 2.2f;
+                    drawIntroCutout2D(cutId[ICUT_EMBER], 16, 16, ex, ey, esz, esz, 0.0f,
+                                      scCol(255), scCol(185), scCol(88), 24, 14 + (e & 3), 2.35f);
+                }
+            }
+
+            // Cinema Letterbox Bars (14px top & bottom) + Weathered Bronze Hairline
+            hudRect(0.0f,   0.0f, 256.0f, 14.0f, 0, 0, 0, 31, 24, 3.10f);
+            hudRect(0.0f, 178.0f, 256.0f, 14.0f, 0, 0, 0, 31, 24, 3.10f);
+            u8 brR = scCol(slideIdx == 1 ? 185 : 196);
+            u8 brG = scCol(slideIdx == 1 ?  68 : 132);
+            u8 brB = scCol(slideIdx == 1 ?  56 :  62);
+            hudRect(0.0f,  14.0f, 256.0f,  1.0f, brR, brG, brB, 28, 25, 3.15f);
+            hudRect(0.0f, 177.0f, 256.0f,  1.0f, brR, brG, brB, 28, 25, 3.15f);
+
+            // Subtle progress bar along the bottom cinema edge
+            float pW = clampf((float)frame / (float)autoHoldFrames, 0.0f, 1.0f) * 256.0f;
+            hudRect(0.0f, 190.0f, pW, 2.0f, brR, brG, brB, 26, 26, 3.20f);
+
+            glFlush(GL_TRANS_MANUALSORT);
+            swiWaitForVBlank();
+            if (doTop) dmaCopy(fbTop, vramTop, sizeof(fbTop));
+            frame++;
+        }
+    }
+
+    // Cleanly stop intro ambience & wait 3 VBlanks so ARM7 finishes DMA before freeing RAM
+    if (introAmbCh >= 0) {
+        soundKill(introAmbCh);
+        introAmbCh = -1;
+        for (int v = 0; v < 3; ++v) swiWaitForVBlank();
+    }
+    if (introAmbBuf) {
+        std::free(introAmbBuf);
+        introAmbBuf = nullptr;
+    }
+    glResetTextures();
+}
+
 int main() {
     lcdMainOnBottom();
     videoSetMode(MODE_0_3D);
@@ -5763,8 +6191,11 @@ int main() {
     initNitroPacks();
     G.shuffleSessionTheaters();
 
-    // Show Top Screen A.R. graphics Logo + Bottom Screen Nintendo DS Health & Safety Warning
+    // Show Top Screen A.R. Games Logo + Bottom Screen Stylized Copyright
     runBootSplash(vramTop);
+
+    // Show Dark Witcher-3 Style Motion-Comic Intro Story Slideshow (English)
+    runIntroStory(vramTop);
 
     (void)loadedSave;
     // Boot directly into the Live 3D Dual-Screen Main Menu!
@@ -5804,6 +6235,15 @@ int main() {
             }
 
             stepMenuFrame(kd, newTap, tapX, tapY);
+            if (gWantReplayIntro) {
+                gWantReplayIntro = false;
+                stopMenuBgm();
+                for (int v = 0; v < 3; ++v) swiWaitForVBlank();
+                tickMenuBgmMem();
+                runIntroStory(vramTop);
+                enterMainMenu(true);
+                continue;
+            }
 
             render3DBottomScreen();
             bool doTop = forceTop || ((frameNum & 1u) == 0u);
