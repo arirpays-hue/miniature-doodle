@@ -407,6 +407,8 @@ def main():
         ext_l = os.path.splitext(p)[1].lower()
         if stem.startswith("bgm_"):
             hz, max_s = 10000, 190.0
+        elif stem.startswith("splash_"):
+            hz, max_s = 11025, 85.0
         elif stem.startswith("amb_"):
             hz, max_s = 11025, 6.2
         elif stem.startswith("radio_") or stem == "comms_hit_target_mp3":
@@ -452,3 +454,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+  
