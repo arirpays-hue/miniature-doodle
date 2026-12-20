@@ -9,6 +9,7 @@
 #include "asset_ids.h"
 #include "splash_screens.h"
 #include "intro_story.h"
+#include "game_logo.h"
 
 static constexpr int SCR_W = 256;
 static constexpr int SCR_H = 192;
@@ -5079,11 +5080,35 @@ static void renderTopMenuScreen() {
     fillRect(fbTop, 0, 0, SCR_W, SCR_H, rgb8(5, 14, 26));
     for (int gy = 44; gy < 176; gy += 16) fillRect(fbTop, 4, gy, SCR_W - 8, 1, rgb8(9, 24, 42));
 
-    fillRect(fbTop, 0, 0, SCR_W, 40, rgb8(9, 26, 46));
-    fillRect(fbTop, 0, 40, SCR_W, 1, rgb8(48, 128, 182));
-    drawText(fbTop, 53, 8,  "NAVAL BATTLESHIP 3D", rgb8(24, 52, 82), 2);
-    drawText(fbTop, 52, 7,  "NAVAL BATTLESHIP 3D", rgb8(115, 232, 255), 2);
-    drawText(fbTop, 56, 27, "ARMADA COMMAND EDITION - 65 THEATERS", rgb8(255, 222, 108), 1);
+    // Render Official HD Game Title Logo Banner (256x44) + subtle live metallic glint sweep!
+    {
+        int px = 0;
+        const int totalPx = GAME_LOGO_W * GAME_LOGO_H;
+        const int rleLen = (int)sizeof(GAME_LOGO_RLE);
+        for (int i = 0; i + 1 < rleLen && px < totalPx; i += 2) {
+            int cnt = GAME_LOGO_RLE[i];
+            u16 col = GAME_LOGO_PAL[GAME_LOGO_RLE[i + 1]];
+            while (cnt-- > 0 && px < totalPx) fbTop[px++] = col;
+        }
+        float sweepPhase = wrap01(M.menuTime * 0.24f);
+        if (sweepPhase < 0.36f) {
+            int sweepX = (int)((sweepPhase / 0.36f) * 320.0f) - 48;
+            u16 glintCol = rgb8(245, 252, 255);
+            for (int ly = 4; ly < 36; ++ly) {
+                int sx = sweepX + (ly >> 1);
+                for (int dx = 0; dx < 8; ++dx) {
+                    int gx = sx + dx;
+                    if (gx < 16 || gx >= 240) continue;
+                    u16 cur = fbTop[ly * SCR_W + gx];
+                    int lum = (cur & 31) + ((cur >> 5) & 31) + ((cur >> 10) & 31);
+                    if (lum >= 54) {
+                        int a = (dx >= 2 && dx <= 5) ? 16 : 9;
+                        fbTop[ly * SCR_W + gx] = blend15(cur, glintCol, a);
+                    }
+                }
+            }
+        }
+    }
 
     fillRect(fbTop, 6, 46, 152, 128, rgb8(8, 22, 38));
     drawRect(fbTop, 6, 46, 152, 128, rgb8(40, 96, 140));
@@ -6273,8 +6298,22 @@ static void renderLoadingTopImage(u16* fb, const uint8_t* topIdxBuf, const u16 t
 
     // Fallback stylized tactical card if loading.pak was not packed yet
     fillRect(fb, 0, 0, SCR_W, SCR_H, scaleCol15(rgb8(6, 16, 30), fade255));
-    drawRect(fb, 8, 8, SCR_W - 16, SCR_H - 16, scaleCol15(rgb8(76, 198, 240), fade255));
-    drawText(fb, 54, 46, "NAVAL BATTLESHIP 3D", scaleCol15(rgb8(115, 232, 255), fade255), 2);
+    {
+        u16 lpal[256];
+        for (int i = 0; i < 256; ++i) lpal[i] = scaleCol15(GAME_LOGO_PAL[i], fade255);
+        int px = 0;
+        const int totalPx = GAME_LOGO_W * GAME_LOGO_H;
+        const int rleLen = (int)sizeof(GAME_LOGO_RLE);
+        for (int i = 0; i + 1 < rleLen && px < totalPx; i += 2) {
+            int cnt = GAME_LOGO_RLE[i];
+            u16 col = lpal[GAME_LOGO_RLE[i + 1]];
+            while (cnt-- > 0 && px < totalPx) {
+                fb[(12 + (px / GAME_LOGO_W)) * SCR_W + (px % GAME_LOGO_W)] = col;
+                px++;
+            }
+        }
+    }
+    drawRect(fb, 8, 62, SCR_W - 16, SCR_H - 70, scaleCol15(rgb8(76, 198, 240), fade255));
     char l1[40], l2[40];
     std::snprintf(l1, sizeof(l1), "DEPLOYING STAGE %d", targetStage);
     std::snprintf(l2, sizeof(l2), "THEATER: %s", th.name);
